@@ -1,0 +1,12 @@
+ boards/cuav/fmu-v6x/cgtd070.px4board                           |    2 [32m+[m[31m-[m
+ msg/CMakeLists.txt                                             |    1 [32m+[m
+ msg/PnGuidanceObserverDiag.msg                                 |   30 [32m+[m
+ src/modules/cgtd070/library/include/cgtd070_core.hpp           |    7 [32m+[m
+ src/modules/cgtd070/library/include/cgtd070_protocol_types.hpp |    9 [32m+[m
+ src/modules/cgtd070/library/include/cgtd070_rc_knob.hpp        |   29 [32m+[m
+ src/modules/cgtd070/library/src/cgtd070_core.cpp               |   33 [32m+[m[31m-[m
+ src/modules/cgtd070/px4_module/cgtd070_app.cpp                 | 2025 [32m++++++++++[m[31m-------------------[m
+ src/modules/cgtd070/px4_module/cgtd070_app.hpp                 |   44 [32m+[m[31m-[m
+ src/modules/logger/logged_topics.cpp                           |    1 [32m+[m
+ src/modules/pn_guidance/pn_guidance.cpp                        | 3019 [32m+++++++++++++++++++++++++++++++++++++++[m[31m-----[m
+ 11 files changed, 3519 insertions(+), 1681 deletions(-)

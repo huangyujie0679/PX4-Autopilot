@@ -282,6 +282,7 @@ set(msg_files
 	PnGuidanceRateEstimatorDiag.msg
 	Cgtd070Diag.msg
 	PnGuidanceObserverDiag.msg
+	VehicleTargetRange.msg
 )
 list(SORT msg_files)
 

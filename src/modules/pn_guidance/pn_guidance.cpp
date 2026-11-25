@@ -305,7 +305,7 @@
  *    This indirectly limits initial body-rate demand while the stabilized gimbal is acquiring the post-launch motion.
  *  - The existing CLEARANCE/TRANSITION state machine is retained; the protection window spans those states and
  *    naturally continues into early BPN, reaching full authority 1.5s after RELEASE.
- *  - Keep PN_N=3, BPN_ACCEL_MAX=12m/s^2, lead=65deg, max tilt=75deg and thrust budgets unchanged.
+ *  - Keep PN_N=3, lead=65deg, max tilt=75deg and thrust budgets unchanged; V22.08U1 raises BPN_ACCEL_MAX to 16m/s^2.
 
  *
  * V22.04 (2026-11-05) -- adaptive BPN jerk + 110deg/s full slew:
@@ -322,7 +322,214 @@
  *  - Keep 4Hz LOS-rate notch, 6.5m/s^2 axial cap, vertical-priority thrust sync,
  *    Vt=[0,0,0], EKF/IMU fallback logic, and all safety/state-machine logic unchanged.
 */
-#define PN_GUIDANCE_BUILD_TAG "v22.06-gimbal-load-supervisor-yawreset-guard-20261106"
+/*
+ * V22.07 (2026-11-18) -- higher sustained axial authority + mechanical gimbal unloading:
+ *  - Raise the continuous V22.06 gimbal-supervisor axial floor from 3.0 to 4.5 m/s^2.
+ *    The 1.5 s RELEASE protection still starts at 3.5 m/s^2, and the 180 ms EKF attitude-reset
+ *    guard still caps axial acceleration at 3.0 m/s^2; those transient safety guards are unchanged.
+ *  - Add a body-relative mechanical gimbal-unload assist.  It acts on the gimbal-center direction
+ *    relative to the airframe zero-boresight (Body -Z), not on image miss angle.  The assist starts
+ *    beyond 25 deg off-axis, reaches full scheduling at 50 deg, is capped at 1.8 m/s^2, and is
+ *    low-pass filtered in Body coordinates (tau=0.28 s) to avoid adding command chatter.
+ *  - The unload vector is projected onto the plane normal to the target LOS before being added to
+ *    the shaped lateral BPN command, so it does not deliberately consume axial closing acceleration.
+ *  - Image-miss gating keeps mechanical unloading fully available while the target is well centered
+ *    (<=2 deg), smoothly fades it between 2 and 6 deg, and disables it above 6 deg so the existing
+ *    V22.05 image-centering term retains priority during large tracking error/reacquisition.
+ *  - Add V22.07 unload diagnostics to PnGuidanceGuidanceDiag (message version 5).
+ *
+ * V22.08R (2026-11-19) -- conservative rollback/stability revision on confirmed V22.08 structure:
+ *     - no BPN direction-rate limiter in the formal control path; no reversal-specific or >90deg hard-direction logic;
+ *     - GIMBAL_SUPERVISOR_AXIAL_MIN 4.5 -> 5.5 m/s^2;
+ *     - keep V22.08 LOS-rate guard and V22.07 mechanical gimbal unloading;
+ *     - slower LOS-guard stress release (0.30 -> 0.40s), gimbal supervisor release (0.45 -> 0.55s),
+ *       and unload LPF (0.28 -> 0.35s) to reduce low-frequency gain/thrust pumping without changing BPN direction topology;
+ *     - fix V22.08 jerk-cap lower-clamp bug so the intended 75 m/s^3 stressed cap can actually be used.
+ *
+ * V22.08 (2026-11-18) -- stabilized-gimbal cancellation guard / anti-hunting shaping:
+ *  - Flight-log finding: during BPN, GIM and BODY LOS-rate contributions are each about 1.2 rad/s,
+ *    are ~173 deg opposed, and cancel to a ~0.2 rad/s formal LOS rate.  No gross 20 ms timing error was found;
+ *    the high 1.5~3 Hz rate reversals appear only after the airframe/gimbal closed loop becomes active.
+ *  - Add a body-transported LOS-rate angular-acceleration guard after the existing LPF+4Hz notch.  The previous
+ *    guarded inertial-rate vector is first rotated into the current Body frame with gyro, then only implausibly-fast
+ *    changes are limited.  Clean geometry remains responsive; high GIM/BODY cancellation tightens the limit.
+ *  - High image miss (>2 deg) and high true LOS-rate relax the guard so reacquisition/terminal geometry is not frozen.
+ *  - Keep the V21.12 shadow observer diagnostic-only: the 2026-11-18 log showed shadow noisier than formal.
+ *  - When the LOS-rate guard is active / cancellation confidence is low, cap adaptive BPN jerk and extra prediction
+ *    lead instead of letting a large questionable rate automatically request 240~300 m/s^3 jerk and 80 ms extra lead.
+ *  - Raise gimbal-supervisor minimum attitude slew 90->100 deg/s.  With the LOS-rate guard removing command chatter,
+ *    this reduces q_raw->q_cmd phase lag instead of slowing the attitude loop exactly when hunting is present.
+ *  - Add asymmetric gimbal-load scheduling (fast attack 0.08 s / slow release 0.45 s) so axial/slew/lead authority
+ *    is removed quickly but restored gradually, suppressing accelerate-relax-accelerate pumping.
+ *  - Keep nominal PN_N=3, BPN_MAX=12, V22.08S authority matching / IMU20 fallback / gimbal unloading unchanged.
+ *  - Speed-plan update: 30~35m/s target, mild braking, 36~38m/s hard protection; BPN Vc hard max=20m/s with 15->20 terminal scheduling. (superseded by U3 tail-chase relative-Vc scaling)
+ */
+/*
+ * V22.08U2 (2026-11-20) -- stability/smoothness revision on V22.08U1:
+ *  - keep TARGET_LOSS_GRACE=80ms, BPN_ACCEL_MAX=16m/s^2, PN_N=3 and the existing quaternion slew/lead topology;
+ *  - terminal guard relaxation 0.45->0.22 and terminal LOS-rate accel boost 0.8->0.35rad/s^2;
+ *  - LOS-guard stress release 0.40->0.55s so anti-hunting does not rapidly disengage/re-engage;
+ *  - BPN jerk 90/160/240, abs300 -> 90/140/200, abs220m/s^3; direction catch-up boost 1.25->1.10;
+ *  - terminal catch/gain and Vc-cap authority rise more gradually; terminal slew floor/max 125/135 -> 120/130deg/s;
+ *  - add final collective PT1 + asymmetric slew limiting after final-q thrust sync;
+ *  - safety-critical altitude-floor, EKF reset and launch-clearance paths bypass/re-seed thrust smoothing.
+ *
+ * Important: no BPN direction memory, no direction-rate limiter, no extra attitude low-pass and no new predictor are added.
+ * This avoids introducing a new phase-lag/overshoot mechanism while directly reducing the measured 1.5~3Hz command pumping source.
+ */
+/*
+ * V22.08U3 (2026-11-21) -- 28 m/s fixed-wing tail-chase relative-velocity revision:
+ *  - keep the U2 anti-hunting, BPN jerk and final collective smoothing unchanged;
+ *  - replace the stationary-target Vc prior with a tail-chase target-velocity prior of 28 m/s;
+ *  - estimate target horizontal track from a speed-scheduled blend of LOS horizontal direction and own-aircraft horizontal track;
+ *  - use Vc=(Va-Vt_est) dot LOS, with 5 m/s fallback and 12 m/s plausibility cap for this 28 m/s tail-chase mission;
+ *  - re-scale terminal Vc thresholds from 11/18 to 2.5/6.0 m/s so terminal response still works with true relative closure;
+ *  - re-scale target-pass arming from 8 to 2 m/s and negative-closing trigger from -3 to -1.5 m/s;
+ *  - keep absolute speed schedule 35/34/32/30 m/s and 38 m/s hard limit: for a 28 m/s target this corresponds to
+ *    roughly 7/6/4/2 m/s nominal closure at low/medium/high LOS rates; axial taper 6->4.5m/s recovers closure time without raising the 35m/s speed target.
+ */
+/*
+ * V22.08U4 (2026-11-21) -- 40~45m/s fast tail-follow + target-range stand-off guard:
+ *  - speed schedule 44/43/41/38m/s, hard speed limit 48m/s, axial accel cap 8m/s^2;
+ *  - keep PN_N=3, BPN_ACCEL_MAX=16, U2 LOS anti-hunting, BPN jerk and final-thrust smoothing unchanged;
+ *  - raise physical relative-Vc plausibility cap to 20m/s but intentionally cap PN Vc gain at 9->10m/s for smooth high-speed pursuit;
+ *  - add independent vehicle_target_range input; 44m/s schedule is allowed only while range is fresh, otherwise speed target is capped to 40m/s;
+ *  - normal close-in behavior uses a predictive closure envelope sqrt(2*a*(R-Rhold)) with Rhold=7m, a=4m/s^2;
+ *  - 5m is emergency hard floor only; proximity controller owns LOS-axis acceleration below the braking envelope while lateral BPN remains unchanged;
+ *  - target range-rate is preferred when supplied; otherwise PX4 derives and filters closing speed from range difference;
+ *  - final collective smoothing remains tau=20ms with 3.0/2.4 per-second slew so the speed increase does not reintroduce thrust pumping.
+ */
+/*
+ * V23.00 (2026-11-21) -- PROX master switch only:
+ *  - add compile-time PROX_valid master switch. Default TRUE.
+ *  - PROX_valid=true: keep the original U4 proximity braking/follow logic unchanged.
+ *  - PROX_valid=false: bypass only the PROX braking/follow controller; no additional secondary protection is added.
+ */
+/*
+ * V23.01 (2026-11-21) -- no-range speed-cap adjustment only:
+ *  - FAST_APPROACH_NO_RANGE_SPEED_CAP 35 -> 40 m/s.
+ *  - no changes to PROX, BPN, braking, attitude-slew or thrust-smoothing logic.
+ */
+/*
+ * V23.02 (2026-11-21) -- unified 40~44m/s far-field speed schedule:
+ *  - GUIDANCE_SPEED_MID_2 41 -> 42 m/s.
+ *  - GUIDANCE_SPEED_MIN 38 -> 40 m/s.
+ *  - keep CRUISE/MID_1 at 44/43 m/s and no-range cap at 40 m/s.
+ *  - no changes to PROX, BPN, braking, attitude-slew, LOS-rate guard or thrust smoothing.
+ */
+/*
+ * V23.03A (2026-11-21) -- axial acceleration authority flight-test revision:
+ *  - AXIAL_ACCEL_MAX 8 -> 16 m/s^2.
+ *  - GIMBAL_SUPERVISOR_AXIAL_MIN 6 -> 8 m/s^2.
+ *  - keep 44/43/42/40 m/s speed schedule, PN_N=3, BPN_ACCEL_MAX=16,
+ *    slew/jerk/LOS guard/thrust smoothing/PROX logic unchanged.
+ */
+/*
+ * V23.04 (2026-11-21) -- flight-log-calibrated 45~48m/s speed-control + terminal executability revision:
+ *  - fit from the two EKF-valid V23.02 flights: dV/dt ~= 0.906*a_cmd - 0.0191*V^2;
+ *    45/47.5/50m/s therefore require about 42.7/47.6/52.8m/s^2 axial command at steady level flight.
+ *  - current MAX_THRUST=0.95 cannot sustain 50m/s under that fit; formal schedule is 48/47/46/45m/s,
+ *    GUIDANCE_THRUST_LIMIT=0.92 and AXIAL_ACCEL_MAX=48m/s^2.
+ *  - replace zero-at-target acceleration taper with drag-feedforward + speed-error axial command so 45m/s is
+ *    actually maintainable instead of commanding zero axial acceleration at the target speed.
+ *  - no-range speed cap becomes 45m/s and all speed-target changes are slew-limited to avoid 48->45 steps.
+ *  - tighten magnitude-only BPN authority matching and high-rate BPN jerk while modestly raising terminal slew
+ *    120/130 -> 125/140deg/s; terminal urgency may restore authority only to 0.90 while slew-gap stress persists.
+ *  - PROX envelope rescaled for ~20m/s relative closure: hold8m, cap19, early envelope a=4, brake max20m/s^2 plus 28m/s drag-hold feedforward.
+ */
+/*
+ * V23.05 (2026-11-21) -- continuous multi-source guidance-velocity fusion:
+ *  - keep the proven V23.04a 48/47/46/45m/s speed schedule, AXIAL_ACCEL_MAX=48m/s^2,
+ *    GUIDANCE_THRUST_LIMIT=0.92, BPN/slew/jerk/PROX logic unchanged;
+ *  - add the PX4 v1.17 SensorGps/vehicle_gps_position alias velocity as an independent absolute-speed observation;
+ *  - replace hard EKF/IMU source switching at the guidance output with one continuously propagated
+ *    NED guidance-velocity state: IMU acceleration predicts, EKF/GPS only correct it smoothly;
+ *  - pair-consistency gating rejects an isolated EKF/GPS/IMU source when the other two agree;
+ *  - observation correction is PT1-shaped and additionally limited to 6m/s^2, so reset/reacquire events
+ *    cannot create a velocity step; a second scalar speed slew limit is 20m/s^2 up / 25m/s^2 down;
+ *  - EKF reset/jump immediately removes EKF fusion authority and requires 0.5s continuous consistency
+ *    before recovery; GPS quality is continuously weighted by satellites/eph/speed variance;
+ *  - severe velocity-source disagreement lowers axial authority smoothly (48 -> >=16m/s^2) without
+ *    changing the 45~48m/s speed target itself, preventing a bad velocity estimate from sustaining 0.92 thrust;
+ *  - pn_guidance_guidance_diag version 12: fb10_s=raw GPS speed, fb_s=fused guidance speed,
+ *    fb_b=velocity confidence; vel_src=5 denotes continuous fused guidance velocity.
+ *
+ * V23.06 (2026-11-21) -- visual-dropout reacquire coast + earlier terminal response:
+ *  - target/control LOS false: exact last-command hold 80->250ms; BPN state may then coast to 500ms
+ *    along the current flight path while stale lateral BPN smoothly decays to zero; stale LOS is never
+ *    used to generate a fresh PN direction during the coast window.
+ *  - LOS observer reacquire grace 120->250ms; reacquisition resumes from the coasted BPN jerk state.
+ *  - terminal LOS-rate evidence starts at 0.15rad/s and trigger level 0.24; terminal-only Vc gain cap 10->11m/s.
+ *  - speed schedule 48/47/46/45, velocity fusion, thrust budget, PN_N, BPN max and slew limits unchanged.
+ *
+ * V23.07 (2026-11-21) -- full-closure PN gain + terminal-only lateral authority release:
+ *  - BPN Vc cap 9->18m/s in normal BPN, with terminal scheduling to 20m/s, so high-speed closure is no longer artificially halved.
+ *  - add kinematic terminal evidence based directly on LOS-rate x closing-speed; centered targets can still trigger early terminal response.
+ *  - keep far-field BPN cap at 16m/s^2, but terminal gain urgency smoothly releases up to 22m/s^2; LOS-guard floor rises 14->20m/s^2 only in strong terminal geometry.
+ * V23.08 (2026-11-21) -- 120ms terminal LOS lead + execution-aware stronger terminal PN/lateral authority:
+ *  - keep normal/far-field PN_N=3 and BPN cap=16m/s^2; terminal-only PN gain may rise smoothly to 3.8 when execution remains acceptable.
+ *  - terminal total lateral/BPN authority rises from 22->28m/s^2, with LOS-guard stressed floor 20->24m/s^2; extra authority is execution-aware.
+ *  - preserve normal 35~80ms extra LOS lead, but terminal/vertical-risk urgency raises the downstream-control lead to 120ms; total capture-to-future prediction cap remains 300ms.
+ *  - BPN Vc 18/20m/s, velocity fusion, speed schedule, thrust budget, dropout coast, slew and PROX logic remain unchanged.
+ *  - PN_N=3, 48/47/46/45m/s speed schedule, V23.05a velocity fusion, 0.92 thrust budget and 125/140deg/s slew remain unchanged.
+ */
+/* V23.10 target-loss RTL handover:
+ *  - continuous target/control-LOS loss keeps the existing 0~250ms HOLD + 250~500ms COAST behavior;
+ *  - after 500ms, pn_guidance enters its existing SAFE_HOVER braking state and requests native PX4 RTL while
+ *    mc_pos_control deliberately remains stopped; only after Commander confirms AUTO_RTL does pn_guidance start mc_pos_control,
+ *    then immediately yield its attitude publisher after startup succeeds; requests are bounded and timeout back to SAFE_HOVER;
+ *  - Manual/Stabilized/Acro RC ownership is absolute highest priority: it cancels all pending RTL retries,
+ *    latches pn_guidance output suppression until DISARM, and leaves control to Commander/mc_att_control.
+ */
+/* V23.12 (2026-11-22) -- real-flight-calibrated head-on terminal authority + vertical path convergence:
+ *  - keep V23.11 soft axial-only vertical corridor, BPN absolute cap 32m/s^2, PN_N terminal max 3.8,
+ *    BPN Vc 18/20m/s and the existing target-loss RTL/manual-priority logic unchanged;
+ *  - add a mode-neutral terminal AUTHORITY proxy from bounded ownship LOS closure.  It prevents the fixed
+ *    28m/s tail-chase target-motion prior from withdrawing PN/BPN authority when a true head-on encounter
+ *    drives `_vc_used` toward zero.  This proxy does NOT increase LOS prediction lead;
+ *  - add a symmetric terminal flight-path-angle assist: gamma_up smoothly follows LOS elevation with a
+ *    <=3m/s^2 velocity-normal acceleration.  It has no fixed altitude/range bias and is included before
+ *    the execution-aware lateral cap, targeting the observed below/above-target near-miss without changing
+ *    the 45m/s no-range speed schedule or adding a hard vertical command;
+ *  - retain the V23.11 short-loss HOLD/COAST behavior; no unvalidated stale-LOS extrapolator is added.
+ */
+/* V23.13 (2026-11-22) -- 50m/s-class sprint with terminal maneuver margin:
+ *  - preserve V23.12 terminal-authority proxy, LOS prediction/observer, target-loss RTL handover and absolute RC manual priority;
+ *  - no-range far-field speed target 45->50m/s; schedule becomes 50/50/48/45m/s so terminal LOS-rate
+ *    still releases axial speed demand instead of trying to hold 50m/s through closest approach;
+ *  - retain the real-flight drag fit dV/dt ~= 0.906*a_cmd - 0.0191*V^2 and AXIAL_DRAG_FF_K_CMD=0.02110;
+ *    AXIAL_ACCEL_MAX 48->50m/s^2 and guidance thrust budget 0.92->0.95. With measured drag this is a
+ *    ~48-49m/s realizable sprint on the present airframe, not a guaranteed 55m/s mode;
+ *  - speed-target rise/fall slew 3/1.5 -> 4/4m/s^2; normal/hard brake authority 8/12 -> 10/14m/s^2;
+ *    hard protection 51->53m/s and progressive hard braking starts 51.5m/s;
+ *  - velocity predictor acceleration guard 60->65m/s^2. BPN caps/gains and LOS lead stay unchanged because
+ *    extra BPN/lead cannot compensate for propulsion saturation and can reduce smoothness;
+ *  - scale the V23.12 symmetric flight-path assist 3->4m/s^2 and keep a filtered 70% pre-terminal base gate.
+ *    This assist remains velocity-normal, symmetric up/down and carries no fixed altitude bias.
+ */
+/* V23.14-SMOOTH (2026-11-22) -- V23.08 smoothness backbone + V23.13 50m/s/RTL infrastructure:
+ *  - keep V23.13 50/50/48/45m/s schedule, AXIAL_ACCEL_MAX=50m/s^2, GUIDANCE_THRUST_LIMIT=0.95,
+ *    V23.05 continuous velocity fusion, V23.08 LOS anti-hunting/120ms terminal lead, V23.10 RTL handover
+ *    and absolute RC manual priority;
+ *  - restore the V23.08 speed-command shaping: target rise/fall 3.0/1.5m/s^2 and brake authority 8/12m/s^2;
+ *  - restore V23.08 mechanical gimbal-unload scheduling: 25/50deg, gain 2.8, max 1.8m/s^2, tau 0.35s;
+ *  - restore V23.08 terminal lateral authority: TERMINAL_BPN_ACCEL_MAX=28m/s^2 and guard floor=24m/s^2;
+ *  - disable V23.11 vertical corridor and V23.12/13 terminal vertical-path assist for a clean A/B flight;
+ *    the code and diagnostics remain compiled so they can be re-enabled later with one switch;
+ *  - EKF attitude-reset guard still limits axial/slew/lead authority, but reset no longer bypasses the final
+ *    collective smoother or thrust-sync correction filter. This prevents a reference-frame reset from causing
+ *    an artificial one-cycle 0.8->0.1 collective collapse while retaining altitude-floor/CLEARANCE bypasses.
+ */
+/* V23.14B-SMOOTH-TURN (2026-11-22) -- modest BPN turning-authority increase without reopening command pumping:
+ *  - PN_N 3.00 -> 3.20, so clean far/mid-field PN demand rises by 6.7% before saturation;
+ *  - BPN_ACCEL_MAX 16 -> 18m/s^2 and terminal cap 28 -> 30m/s^2, giving more sustained lateral authority;
+ *  - TERMINAL_PN_N_MAX 3.80 -> 4.00 and terminal stressed floor 24 -> 25m/s^2;
+ *  - keep LOS-rate anti-hunting, BPN jerk limits, attitude slew 110/123/135deg/s, V23.08 smooth speed/thrust shaping,
+ *    V23.14 EKF-reset collective continuity, and all RTL/RC-priority logic unchanged;
+ *  - keep adaptive control lead unchanged: normal scheduling remains bounded below terminal authority and
+ *    LOS_CONTROL_EXTRA_LEAD_TERMINAL_US stays 120ms; capture-age max remains 170ms and total prediction cap 300ms.
+ */
+#define PN_GUIDANCE_BUILD_TAG "v23.14b-smooth-turn-bpn32-lat30-terminal120ms-20261122"
 
 #include <px4_platform_common/module.h>
 #include <px4_platform_common/module_params.h>
@@ -342,6 +549,7 @@
 #include <uORB/topics/vehicle_acceleration.h>
 #include <uORB/topics/vehicle_attitude_setpoint.h>
 #include <uORB/topics/vehicle_local_position.h>
+#include <uORB/topics/sensor_gps.h>
 #include <uORB/topics/vehicle_status.h>
 #include <uORB/topics/manual_control_setpoint.h>
 #include <uORB/topics/vehicle_rates_setpoint.h>
@@ -349,8 +557,10 @@
 #include <uORB/topics/vehicle_control_mode.h>
 #include <uORB/topics/vehicle_torque_setpoint.h>
 #include <uORB/topics/vehicle_thrust_setpoint.h>
+#include <uORB/topics/vehicle_command.h>
 
 #include <uORB/topics/vehicle_target_los.h>
+#include <uORB/topics/vehicle_target_range.h>
 #include <uORB/topics/cgtd070_status.h>
 #include <uORB/topics/vehicle_guidance_acceleration.h>
 #include <uORB/topics/pn_guidance_los_diag.h>
@@ -372,6 +582,10 @@ using matrix::Dcmf;
 using matrix::Eulerf;
 using matrix::Quatf;
 using matrix::Vector3f;
+
+// V23.10: module entry used only for the bounded target-loss RTL handover.
+// This symbol is available because the board firmware already contains mc_pos_control.
+extern "C" int mc_pos_control_main(int argc, char *argv[]);
 
 class PnGuidance :
 	public ModuleBase<PnGuidance>,
@@ -577,6 +791,13 @@ The module publishes vehicle_attitude_setpoint directly.
 			 _guidance_release_nav_state_valid ? "" : "invalid/",
 			 (unsigned)_guidance_release_nav_state,
 			 (unsigned)_vehicle_status.nav_state);
+		const uint64_t status_now_rtl = hrt_absolute_time();
+		const float rtl_elapsed_ms = (_rtl_handover_active && status_now_rtl >= _rtl_handover_start_time)
+			? (float)(status_now_rtl - _rtl_handover_start_time) * 1e-3f : 0.f;
+		PX4_INFO("RTL_HANDOVER active=%d mc_pos_ready=%d req=%u elapsed=%.0fms loss=%ums rtl_delay=%ums timeout=%ums",
+			 (int)_rtl_handover_active, (int)_rtl_mc_pos_ready, (unsigned)_rtl_request_count,
+			 (double)rtl_elapsed_ms, (unsigned)(TARGET_LOSS_COAST_MAX_US / 1000ULL),
+			 (unsigned)(RTL_REQUEST_DELAY_US / 1000ULL), (unsigned)(RTL_ACCEPT_TIMEOUT_US / 1000ULL));
 		PX4_INFO("BPN TUNE lateral: PN_N=%.2f BPN_MAX=%.2f m/s^2 flight_gain=%.2f",
 			 (double)PN_N, (double)BPN_ACCEL_MAX, (double)FLIGHT_COMMISSIONING_GAIN);
 		PX4_INFO("BPN TUNE axial: AXIAL_MAX=%.2f degraded_no_vel=%.2f m/s^2 taper=%.2f m/s speed=%.1f/%.1f/%.1f/%.1f hard=%.1f",
@@ -600,7 +821,8 @@ The module publishes vehicle_attitude_setpoint directly.
 			 (double)GUIDANCE_THRUST_VECTOR_MAX_TILT_DEG,
 			 (unsigned)(TARGET_LOSS_GRACE_US / 1000ULL));
 
-		PX4_INFO("PN N=%.2f fixed-wing UNKNOWN Vt: control Vc_est=Va.LOS with EKF/IMU aircraft velocity", (double)PN_N);
+		PX4_INFO("PN N=%.2f tail-chase prior Vt=%.1fm/s; Vc_est=(Va-Vt_est).LOS, PN Vc gain capped %.1f..%.1fm/s",
+			 (double)PN_N, (double)TAILCHASE_TARGET_SPEED_MPS, (double)BPN_VC_GAIN_CRUISE, (double)BPN_VC_GAIN_MAX);
 		PX4_INFO("FLIGHT commissioning gain=%.2f (TRANSITION/BPN normal BPN only)", (double)FLIGHT_COMMISSIONING_GAIN);
 		PX4_INFO("V20 MODE sitl=%d truth_control=%d hw_observer_only=%d control_publish=%d",
 			 (int)SIMULATION_MODE, (int)SIM_USE_TRUTH_LOS_CONTROL,
@@ -651,8 +873,13 @@ The module publishes vehicle_attitude_setpoint directly.
 			 (double)VC_MAX,
 			 (double)VC_LPF_TAU_RISE,
 			 (double)VC_LPF_TAU_FALL);
-		PX4_INFO("V22.02 FIXED-WING target_vel=UNKNOWN comp=%d Vt_NED=[0 0 0]; Vc_est=Va.LOS",
-			 (int)TARGET_VELOCITY_COMPENSATION_ENABLED);
+		PX4_INFO("U4 FIXED-WING target_prior comp=%d speed=%.1fm/s; physical Vc clamp=%.1fm/s",
+			 (int)TARGET_VELOCITY_COMPENSATION_ENABLED, (double)TAILCHASE_TARGET_SPEED_MPS, (double)VC_MAX);
+		PX4_INFO("V23 PROX_valid=%d range_fresh=%d R=%.2fm VcR=%+.2fm/s prox=%d VcDes=%.2f Aprox=%+.2fm/s2 hold=%.1fm hard=%.1fm no_range_speed_cap=%.1fm/s",
+			 (int)PROX_valid, (int)target_range_fresh(status_now), (double)_target_range_filtered_m,
+			 (double)_target_closing_filtered_mps, (int)_proximity_guard_active,
+			 (double)_proximity_vc_des_mps, (double)_proximity_axial_cmd_mps2,
+			 (double)PROX_HOLD_RANGE_M, (double)PROX_HARD_FLOOR_M, (double)FAST_APPROACH_NO_RANGE_SPEED_CAP);
 		PX4_INFO("V22.04 shape: LOS_notch=%d f0=%.1fHz Q=%.1f adaptive_jerk=%.0f/%.0f/%.0f cap=%.0fm/s^3 current=%.1f dir_err=%.1fdeg full_slew=%.1fdeg/s",
 			 (int)LOS_RATE_NOTCH_ENABLED, (double)LOS_RATE_NOTCH_FREQ_HZ, (double)LOS_RATE_NOTCH_Q,
 			 (double)BPN_JERK_LOW, (double)BPN_JERK_MID, (double)BPN_JERK_HIGH, (double)BPN_JERK_ABS_MAX,
@@ -662,12 +889,25 @@ The module publishes vehicle_attitude_setpoint directly.
 			 (unsigned long)(_last_control_extra_lead_us / 1000ULL), (double)_last_adaptive_slew_deg_s,
 			 (double)_last_centering_assist_norm, (unsigned long)(LOS_CONTROL_EXTRA_LEAD_MAX_US / 1000ULL),
 			 (double)GUIDANCE_ATTITUDE_SLEW_HIGH_DEG_S);
-		PX4_INFO("V22.06 GIMBAL_LOAD state=%u risk=%.2f geo=%.2f dyn=%.2f ctrl=%.2f offaxis=%.1fdeg rate=%.1fdeg/s accel=%.0fdeg/s2 caps axial=%.2f slew=%.1f lead=%.1f",
+		PX4_INFO("V22.08R GIMBAL_LOAD state=%u risk=%.2f geo=%.2f dyn=%.2f ctrl_raw=%.2f ctrl_sched=%.2f offaxis=%.1fdeg rate=%.1fdeg/s accel=%.0fdeg/s2 caps axial=%.2f slew=%.1f lead=%.1f",
 			 (unsigned)_gimbal_load_state, (double)_gimbal_load, (double)_gimbal_geometry_load,
-			 (double)_gimbal_dynamic_load, (double)_gimbal_control_load, (double)_gimbal_offaxis_deg,
+			 (double)_gimbal_dynamic_load, (double)_gimbal_control_load, (double)_gimbal_control_load_scheduled, (double)_gimbal_offaxis_deg,
 			 (double)_gimbal_rate_mag_deg_s, (double)_gimbal_accel_mag_filtered_deg_s2,
 			 (double)_gimbal_supervisor_axial_cap, (double)_gimbal_supervisor_slew_cap_deg_s,
 			 (double)_gimbal_supervisor_lead_cap_deg);
+		PX4_INFO("V22.08R LOS_GUARD active=%d stress=%.2f cond=%.1f conf=%.2f alim=%.2frad/s2 step=%.3f->%.3f N=%.2f Bcap=%.1f VcPN=%.1f jerk_cap=%.0f slew_stress=%.0f lead_stress=%lums",
+			 (int)_los_rate_guard_active, (double)_los_rate_guard_stress,
+			 (double)_los_rate_guard_condition, (double)_los_rate_guard_confidence,
+			 (double)_los_rate_guard_accel_limit, (double)_los_rate_guard_raw_step, (double)_los_rate_guard_used_step,
+			 (double)_pn_gain_effective, (double)_bpn_accel_cap_effective, (double)_bpn_vc_gain_used,
+			 (double)LOS_RATE_GUARD_BPN_JERK_CAP, (double)LOS_RATE_GUARD_SLEW_CAP_DEG_S,
+			 (unsigned long)(LOS_RATE_GUARD_LEAD_CAP_US / 1000ULL));
+		PX4_INFO("V22.07 GIMBAL_UNLOAD active=%d assist=%.2fm/s2 off=%.1fdeg miss=%.2fdeg start/full=%.0f/%.0fdeg max=%.2f tau=%.2fs axial_floor=%.1f",
+			 (int)_gimbal_unload_active, (double)_last_gimbal_unload_norm,
+			 (double)_last_gimbal_unload_offaxis_deg, (double)_last_gimbal_unload_miss_deg,
+			 (double)GIMBAL_UNLOAD_START_DEG, (double)GIMBAL_UNLOAD_FULL_DEG,
+			 (double)GIMBAL_UNLOAD_MAX, (double)GIMBAL_UNLOAD_LPF_TAU,
+			 (double)GIMBAL_SUPERVISOR_AXIAL_MIN);
 		PX4_INFO("V22.06 ATT_RESET_GUARD active=%d last_angle=%.1fdeg remaining=%.0fms; recommended EKF2_MAG_TYPE=6 for HW test",
 			 (int)attitude_reset_guard_active(status_now), (double)_last_attitude_reset_angle_deg,
 			 (double)(attitude_reset_guard_active(status_now) ? (_attitude_reset_guard_until - status_now) * 1e-3f : 0.f));
@@ -894,8 +1134,9 @@ private:
 	// the measured downstream attitude/rate/airframe response. This is dynamic, not a blind fixed 100ms lead.
 	static constexpr uint64_t LOS_CONTROL_EXTRA_LEAD_MIN_US = 35000ULL; // 35ms in calm geometry
 	static constexpr uint64_t LOS_CONTROL_EXTRA_LEAD_MID_US = 55000ULL; // ~55ms moderate LOS dynamics
-	static constexpr uint64_t LOS_CONTROL_EXTRA_LEAD_MAX_US = 80000ULL; // 80ms terminal cap
-	static constexpr uint64_t LOS_PREDICT_TOTAL_MAX_US = 250000ULL;     // age + extra lead hard cap
+	static constexpr uint64_t LOS_CONTROL_EXTRA_LEAD_MAX_US = 80000ULL; // normal adaptive ceiling; terminal lead is scheduled separately
+	static constexpr uint64_t LOS_CONTROL_EXTRA_LEAD_TERMINAL_US = 120000ULL; // V23.08: measured downstream attitude/airframe response compensation
+	static constexpr uint64_t LOS_PREDICT_TOTAL_MAX_US = 300000ULL;     // V23.08: allow <=170ms capture age + 120ms terminal lead
 	static constexpr float LOS_CONTROL_LEAD_RATE_P1 = 0.10f; // rad/s
 	static constexpr float LOS_CONTROL_LEAD_RATE_P2 = 0.25f; // rad/s
 	static constexpr float LOS_CONTROL_LEAD_RATE_P3 = 0.45f; // rad/s
@@ -909,18 +1150,139 @@ private:
 	static constexpr float SHADOW_LOS_MIN_ANGLE_RAD = 1e-6f;
 
 	static constexpr float LOS_MISS_EST_LIMIT_RAD = 0.34906585f; // +/-20 deg
-	static constexpr uint64_t LOS_REACQUIRE_GRACE_US = 120000; // EKF姿态reset后允许LOS observer最多120ms重新建立差分基准
-	static constexpr uint64_t TARGET_LOSS_GRACE_US = 250000; // V21.9.1 target/control LOS短暂掉锁宽限250ms
+	static constexpr uint64_t LOS_REACQUIRE_GRACE_US = 250000ULL; // V23.06: observer/history rebuild may use up to 250ms after a short visual interruption
+	static constexpr uint64_t TARGET_LOSS_GRACE_US = 250000ULL; // V23.06: full last-command hold only for the first 250ms
+	static constexpr uint64_t TARGET_LOSS_COAST_MAX_US = 500000ULL; // V23.06: BPN-only reacquire coast window; never hold stale lateral PN for the full 500ms
+
+	// V23.10: bounded native-RTL handover after a continuous 500ms target loss.
+	static constexpr bool TARGET_LOSS_RTL_ENABLE = true;
+	static constexpr uint64_t RTL_REQUEST_DELAY_US = 100000ULL;   // stay in pn_guidance SAFE_HOVER for 100ms before first RTL request
+	static constexpr uint64_t RTL_REQUEST_RETRY_US = 250000ULL;   // no high-rate command spam while waiting for AUTO_RTL
+	static constexpr uint64_t RTL_ACCEPT_TIMEOUT_US = 1200000ULL; // if Commander never enters RTL, remain SAFE_HOVER
+	static constexpr uint64_t RTL_MC_POS_START_RETRY_US = 200000ULL; // after AUTO_RTL, retry module start while pn_guidance still holds attitude
+	static constexpr uint8_t RTL_MAX_REQUESTS = 4;
 	static constexpr uint64_t LOS_ATTITUDE_SYNC_MAX_US = 40000; // 最多用body rate补偿+/-40ms姿态/LOS采样时差
 	// V21.12: poly6降低IMG微分噪声后，将image+gimbal+body融合后的最终低通缩短为10ms。
-	static constexpr float INERTIAL_LOS_RATE_LPF_TAU = 0.010f; // 保持低延迟主LPF
+	static constexpr float INERTIAL_LOS_RATE_LPF_TAU = 0.010f;
+
+	// V22.08 LOS-rate angular-acceleration guard.  Limits only change of the inertial LOS-rate vector,
+	// after transporting the previous vector into the current Body frame; it is not a simple Body-axis slew.
+	// Ground locked-target log: formal rate d/dt p95~1.43 rad/s^2. Flight hunting p95~10.6 rad/s^2.
+	static constexpr float LOS_RATE_GUARD_ACCEL_STRESS = 1.0f; // V22.08S: moderately stronger high-cancellation anti-hunting guard
+	static constexpr float LOS_RATE_GUARD_ACCEL_CLEAN = 4.0f;  // rad/s^2 when cancellation sensitivity is low
+	static constexpr float LOS_RATE_GUARD_RATE_GAIN = 1.5f;    // extra rad/s^2 per rad/s guarded LOS rate, capped below
+	static constexpr float LOS_RATE_GUARD_RATE_GAIN_CAP = 0.90f; // rad/s^2
+	static constexpr float LOS_RATE_GUARD_CONDITION_LOW = 3.0f;
+	static constexpr float LOS_RATE_GUARD_CONDITION_HIGH = 9.0f;
+	static constexpr float LOS_RATE_GUARD_DENOM_FLOOR = 0.10f; // rad/s, avoids singular condition near zero final rate
+	static constexpr float LOS_RATE_GUARD_MISS_BOOST_START_DEG = 2.0f;
+	static constexpr float LOS_RATE_GUARD_MISS_BOOST_FULL_DEG = 6.0f;
+	static constexpr float LOS_RATE_GUARD_MISS_BOOST_MAX = 3.0f; // rad/s^2
+	static constexpr float LOS_RATE_GUARD_BPN_JERK_CAP = 75.0f; // m/s^3 at full anti-hunting stress
+	static constexpr float LOS_RATE_GUARD_SLEW_CAP_DEG_S = 110.0f;
+	static constexpr uint64_t LOS_RATE_GUARD_LEAD_CAP_US = 35000ULL; // use minimum extra lead at full stress
+	static constexpr float LOS_RATE_GUARD_STRESS_ATTACK_TAU = 0.06f;
+	static constexpr float LOS_RATE_GUARD_STRESS_RELEASE_TAU = 0.55f; // V22.08U2: hold anti-hunting protection longer after a clipped LOS-rate step
+	static constexpr float LOS_RATE_GUARD_PN_N_MIN = 2.70f;
+	static constexpr float LOS_RATE_GUARD_BPN_ACCEL_MIN = 14.0f; // V22.08U1: keep the original 87.5% stress-floor ratio after BPN max 12->16
+
+	// V22.08S control-authority matching.  This NEVER rotates or delays the BPN direction.
+	// When the previous raw attitude target is persistently far ahead of the actually commanded
+	// attitude while LOS guard stress is high and image miss is small, only the BPN magnitude
+	// is reduced.  This keeps direction immediately correct while avoiding q_raw running away
+	// from a slew-limited airframe and exciting a low-frequency hunt.
+	static constexpr float BPN_AUTH_ATT_GAP_START_DEG = 8.0f;
+	static constexpr float BPN_AUTH_ATT_GAP_FULL_DEG = 18.0f;
+	static constexpr float BPN_AUTH_MISS_FULL_DEG = 1.5f;
+	static constexpr float BPN_AUTH_MISS_ZERO_DEG = 3.0f;
+	static constexpr float BPN_AUTH_STRESS_START = 0.40f;
+	static constexpr float BPN_AUTH_STRESS_FULL = 0.80f;
+	static constexpr float BPN_AUTH_STRESS_FLOOR_WEIGHT = 0.50f; // q-gap/slew alone can trigger half-strength anti-hunting
+	static constexpr float BPN_AUTH_MIN_SCALE = 0.72f;
+	static constexpr float BPN_AUTH_ATTACK_TAU = 0.08f;
+	static constexpr float BPN_AUTH_RELEASE_TAU = 0.60f;
+
+	// V22.08U terminal/collision-risk release. This NEVER rotates BPN direction and adds no LOS predictor.
+	// Compared with V22.08T, terminal entry no longer relies mainly on image miss. A large inertial LOS rate
+	// together with meaningful closing speed and airframe/gimbal lag is treated as early "near-miss" evidence.
+	// Once triggered, catch-up/gain authority is held briefly so a momentary improvement cannot immediately
+	// collapse the terminal response again.
+	static constexpr uint64_t TERMINAL_RESPONSE_ENABLE_DELAY_US = 800000ULL; // preserve launch shaping for first 0.8 s
+	static constexpr float TERMINAL_MISS_START_DEG = 2.5f;
+	static constexpr float TERMINAL_MISS_FULL_DEG = 5.5f;
+	static constexpr float TERMINAL_OFFAXIS_START_DEG = 38.0f;
+	static constexpr float TERMINAL_OFFAXIS_FULL_DEG = 58.0f;
+	static constexpr float TERMINAL_GAP_START_DEG = 12.0f;
+	static constexpr float TERMINAL_GAP_FULL_DEG = 28.0f;
+	static constexpr float TERMINAL_LOS_RATE_START = 0.15f; // V23.06: earlier terminal evidence (~8.6deg/s), before LOS-rate becomes extreme
+	static constexpr float TERMINAL_LOS_RATE_FULL = 0.50f;  // rad/s
+	static constexpr float TERMINAL_VC_START = 4.0f; // U4 high-speed tail-chase terminal scheduling [m/s]
+	static constexpr float TERMINAL_VC_FULL = 10.0f; // U4 full terminal gain scheduling threshold [m/s]
+	static constexpr float TERMINAL_TRIGGER_LEVEL = 0.24f; // V23.06: enter catch/gain response earlier; hold/hysteresis still prevents chatter
+	static constexpr float TERMINAL_HOLD_FLOOR = 0.60f;
+	static constexpr uint64_t TERMINAL_HOLD_US = 650000ULL;
+	static constexpr float TERMINAL_CATCH_ATTACK_TAU = 0.07f; // V22.08U2: avoid abrupt body-catch authority steps
+	static constexpr float TERMINAL_CATCH_RELEASE_TAU = 0.45f;
+	static constexpr float TERMINAL_GAIN_ATTACK_TAU = 0.10f; // V22.08U2: smoother gain/Vc authority engagement
+	static constexpr float TERMINAL_GAIN_RELEASE_TAU = 0.50f;
+	// V23.12: authority-only mode-neutral terminal evidence.  The tail-chase target-speed prior can make
+	// _vc_used collapse toward zero for a true head-on target.  This proxy uses only a bounded fraction of
+	// ownship LOS closure to keep PN/BPN authority from being withdrawn.  It deliberately does NOT drive
+	// LOS prediction lead, so the V23.11 real-flight-validated ~80ms terminal lead is preserved.
+	static constexpr float TERMINAL_MODELESS_AUTH_ATTACK_TAU = 0.10f;
+	static constexpr float TERMINAL_MODELESS_AUTH_RELEASE_TAU = 0.45f;
+	static constexpr float TERMINAL_AUTH_RELEASE_TAU = 0.16f;
+	static constexpr float TERMINAL_GUARD_ACCEL_BOOST_MAX = 0.35f; // V22.08U2: terminal may only moderately loosen LOS-rate acceleration guard
+	static constexpr float TERMINAL_STRESS_RELAX_MAX = 0.22f; // V22.08U2: keep most anti-hunting protection active in terminal geometry
+	static constexpr float TERMINAL_SLEW_FLOOR_DEG_S = 125.0f; // V23.04: small catch-up increase; governor prevents raw-command runaway
+	static constexpr float TERMINAL_SLEW_ABS_MAX_DEG_S = 140.0f; // V23.04: modest increase only; do not pass raw terminal chatter directly
+	static constexpr float TERMINAL_LEAD_FLOOR_DEG = 14.0f;
+
+	// Final-q thrust synchronization: smooth only the correction relative to the raw acceleration preview.
+	// Altitude-floor protection and attitude-reset guard bypass this filter.
+	static constexpr float THRUST_SYNC_CORRECTION_TAU = 0.10f;
+
+	// V22.08U2 final collective smoothing. This is deliberately placed AFTER final-q thrust synchronization.
+	// It suppresses residual collective pumping without changing BPN direction or quaternion target geometry.
+	// Altitude-floor / attitude-reset / launch-clearance safety paths bypass and re-seed the smoother.
+	static constexpr float THRUST_OUTPUT_SMOOTH_TAU = 0.02f;
+	static constexpr float THRUST_OUTPUT_SLEW_UP_PER_S = 3.00f;
+	static constexpr float THRUST_OUTPUT_SLEW_DOWN_PER_S = 2.40f;
+
+	// V23.00 master switch for the original U4 proximity braking/follow controller.
+	// true  = enable PROX braking/follow logic; false = bypass PROX braking/follow logic.
+	static constexpr bool PROX_valid = true;
+
+	// V22.08U4 high-speed stand-off layer. 44m/s fast approach is permitted only with a fresh target-range source.
+	// 5m is a HARD emergency floor, not the normal braking start. Normal braking follows a stopping-distance
+	// envelope and regulates relative closure toward zero at a 7m stand-off distance.
+	static constexpr bool FAST_APPROACH_REQUIRE_RANGE = true;
+	static constexpr uint64_t TARGET_RANGE_TIMEOUT_US = 180000ULL;
+	static constexpr float FAST_APPROACH_NO_RANGE_SPEED_CAP = 50.0f;
+	static constexpr float PROX_HOLD_RANGE_M = 8.0f; // V23.04: extra stand-off margin for ~20m/s closure and 111ms delay
+	static constexpr float PROX_HARD_FLOOR_M = 5.0f;
+	static constexpr float PROX_CLOSURE_CAP_MPS = 19.0f;
+	static constexpr float PROX_REL_DECEL_DES_MPS2 = 4.0f; // V23.04: earlier braking envelope; drag adds deceleration
+	static constexpr float PROX_BRAKE_ACCEL_MAX = 20.0f;
+	static constexpr float PROX_APPROACH_ACCEL_MAX = 24.0f; // V23.04: includes ~28m/s drag-hold feedforward plus closure correction
+	static constexpr float PROX_CLOSURE_KP = 2.5f;
+	static constexpr float PROX_RANGE_LPF_TAU = 0.08f;
+	static constexpr float PROX_RANGE_RATE_LPF_TAU = 0.12f;
+	static constexpr float PROX_BRAKE_ATTACK_TAU = 0.04f;
+	static constexpr float PROX_BRAKE_RELEASE_TAU = 0.25f;
+
+	// V23.07: recent 45~48m/s flights show true relative closure can reach roughly 16~19m/s.
+	// Use 18m/s as the normal PN closure cap and reserve only small terminal headroom above it.
+	static constexpr float BPN_VC_GAIN_CRUISE = 18.0f; // V23.07: use measured high-speed closure instead of clipping PN Vc near 9m/s
+	static constexpr float BPN_VC_CAP_ATTACK_TAU = 0.18f; // V22.08U2: terminal Vc gain rises smoothly instead of stepping
+	static constexpr float BPN_VC_CAP_RELEASE_TAU = 0.55f; // V22.08U2: slower Vc-cap release avoids accelerate-relax-accelerate pumping
 
 	// V22.02: fixed-wing实飞中formal LOS-rate/BPN/collective出现约4Hz窄带振荡。
 	// 在10ms主LPF之后追加一个窄带notch，避免用重低通增加整体PN相位滞后。
-	// 系数按50Hz制导循环设计；Q=2.5仅压制约3~5Hz附近，不主动削弱低频真实目标机动。
+	// V22.08将Q由2.5收窄到6.0：仍压4Hz，但把1.5~3Hz处额外相位滞后显著减小。
 	static constexpr bool LOS_RATE_NOTCH_ENABLED = true;
 	static constexpr float LOS_RATE_NOTCH_FREQ_HZ = 4.0f;
-	static constexpr float LOS_RATE_NOTCH_Q = 2.5f;
+	static constexpr float LOS_RATE_NOTCH_Q = 6.0f;
 	static constexpr float LOS_RATE_NOTCH_FS_HZ = 50.0f;
 
 	static constexpr uint64_t LAUNCH_DURATION_US = 100000;
@@ -949,16 +1311,16 @@ private:
 	// V21.7真机：RELEASE后固定保持RELEASE瞬间姿态100ms，再进入TRANSITION。
 	static constexpr uint64_t HW_CLEARANCE_HOLD_DURATION_US = 100000; // 0.10 s
 
-	static constexpr float CLEARANCE_START_THRUST = 0.25f; // 保持本次实飞实际参数
-	static constexpr float CLEARANCE_THRUST_LIMIT = 0.30f; // 保持本次实飞实际参数
+	static constexpr float CLEARANCE_START_THRUST = 0.30f; // V22.08S-speed35: stronger 0.10 s launch clearance
+	static constexpr float CLEARANCE_THRUST_LIMIT = 0.35f; // preserve 0.05 thrust margin for clearance/guard
 	static constexpr float CLEARANCE_FORWARD_ACCEL = 0.35f; // 保持本次实飞实际参数；V21.7真机hold路径不使用
 
 	// ============================================================
 	// CLEARANCE -> BPN transition
 	// ============================================================
-	// V21.7: 真机RELEASE accepted -> 0.10 s hold + 0.30 s transition = 0.40 s；
-	// 加上既有AUX1 HIGH 0.10 s确认，物理拨杆HIGH -> full BPN约0.50 s。
-	static constexpr uint64_t TRANSITION_DURATION_US = 300000;
+	// V22.08S-speed35: RELEASE accepted -> 0.10 s hold + 0.40 s transition = 0.50 s；
+	// 加上既有AUX1 HIGH 0.10 s确认，物理拨杆HIGH -> full BPN约0.60 s。
+	static constexpr uint64_t TRANSITION_DURATION_US = 400000;
 
 	// WAIT_RELEASE阶段guidance本身不给主动推力。
 	// 真机armed-idle由PX4输出/ESC机制负责。
@@ -988,17 +1350,18 @@ private:
 
 	// 【轴向加速度】沿LOS快速靠近目标的最大净加速度。
 	// V22.02: 按固定翼跟踪需求提高约30%%：5.0->6.5m/s^2；速度无效降级值同步3.0->3.9m/s^2。
-	static constexpr float AXIAL_ACCEL_MAX = 6.5f;
-	static constexpr float AXIAL_ACCEL_DEGRADED_NO_VEL = 3.9f;
+	static constexpr float AXIAL_ACCEL_MAX = 50.0f; // V23.13: 0.95 thrust + measured drag gives a real ~48-49m/s level sprint
+	static constexpr float AXIAL_ACCEL_DEGRADED_NO_VEL = 4.0f; // keep no-velocity fallback conservative
 
 	// V22.04: BPN法向加速度变化率限制改为LOS-rate自适应jerk。
 	// 仍在NED固定坐标系限制矢量delta，避免Body轴旋转本身被误判为jerk。
-	// 50Hz下：90/160/240m/s^3分别对应每周期约1.8/3.2/4.8m/s^2；
-	// raw-vs-shaped方向严重失配时最高允许300m/s^3（6.0m/s^2/周期）快速追赶。
+	// V22.08U2 at 50Hz: 90/140/200m/s^3 correspond to about 1.8/2.8/4.0m/s^2 per cycle;
+	// absolute 220m/s^3 cap limits a single-cycle BPN-vector change to about 4.4m/s^2.
 	static constexpr float BPN_JERK_LOW = 90.0f;   // m/s^3
-	static constexpr float BPN_JERK_MID = 160.0f;  // m/s^3
-	static constexpr float BPN_JERK_HIGH = 240.0f; // m/s^3
-	static constexpr float BPN_JERK_ABS_MAX = 300.0f; // m/s^3
+	static constexpr float BPN_JERK_MID = 130.0f;  // V23.04: reduce terminal command pumping at higher closure
+	static constexpr float BPN_JERK_HIGH = 170.0f; // V23.04: higher-speed terminal anti-hunting
+	static constexpr float BPN_JERK_ABS_MAX = 190.0f; // V23.04: hard anti-chatter ceiling
+	static constexpr float BPN_JERK_ABS_MIN = 60.0f; // V22.08R: lets the existing 75m/s^3 LOS-guard cap actually take effect
 
 	static constexpr float BPN_JERK_LOS_RATE_P1 = 0.12f; // rad/s
 	static constexpr float BPN_JERK_LOS_RATE_P2 = 0.30f; // rad/s
@@ -1006,7 +1369,7 @@ private:
 
 	static constexpr float BPN_JERK_DIR_BOOST_START_DEG = 35.0f;
 	static constexpr float BPN_JERK_DIR_BOOST_FULL_DEG = 75.0f;
-	static constexpr float BPN_JERK_DIR_BOOST_MAX = 1.25f;
+	static constexpr float BPN_JERK_DIR_BOOST_MAX = 1.05f; // V23.04: keep catch-up mild at 45-48m/s
 
 	// ============================================================
 	// V22.03 云台保护型起飞动态释放
@@ -1015,7 +1378,7 @@ private:
 	// 降低机体50~100deg/s快速摆动迫使稳定云台高速反补偿而掉锁的概率。
 	// ============================================================
 	static constexpr uint64_t GIMBAL_PROTECT_DURATION_US = 1500000ULL; // 1.5 s
-	static constexpr float GIMBAL_PROTECT_AXIAL_START = 3.5f;          // m/s^2 -> 6.5
+	static constexpr float GIMBAL_PROTECT_AXIAL_START = 4.0f;          // V22.08S-speed35: m/s^2 -> 6.5 over 1.5 s
 	static constexpr float GIMBAL_PROTECT_BPN_SCALE_START = 0.75f;     // 75% -> 100%
 	static constexpr float GIMBAL_PROTECT_SLEW_START_DEG_S = 80.0f;    // deg/s -> 110
 
@@ -1038,9 +1401,11 @@ private:
 	static constexpr float GIMBAL_LOAD_NO_ACTION = 0.25f;
 
 	// Supervisor outputs.  Normal/safe load leaves V22.05 behaviour unchanged.
-	static constexpr float GIMBAL_SUPERVISOR_AXIAL_MIN = 3.0f;
-	static constexpr float GIMBAL_SUPERVISOR_SLEW_MIN_DEG_S = 90.0f;
+	static constexpr float GIMBAL_SUPERVISOR_AXIAL_MIN = 43.0f; // V23.04: ~45m/s drag-compensation floor; lateral/gimbal protection remains via BPN/slew/lead
+	static constexpr float GIMBAL_SUPERVISOR_SLEW_MIN_DEG_S = 100.0f; // V22.08 balanced: reduce q_raw->q_cmd lag without directly passing chatter
 	static constexpr float GIMBAL_SUPERVISOR_LEAD_HIGH_DEG = 18.0f;
+	static constexpr float GIMBAL_CONTROL_LOAD_ATTACK_TAU = 0.08f;  // s: protect quickly
+	static constexpr float GIMBAL_CONTROL_LOAD_RELEASE_TAU = 0.55f; // V22.08R: slower release to reduce axial/thrust pumping
 	static constexpr float GIMBAL_SUPERVISOR_LEAD_CRITICAL_DEG = 7.0f;
 
 	// Hysteresis for diagnostic state labels.  Continuous control scheduling uses the filtered load directly.
@@ -1061,7 +1426,7 @@ private:
 	static constexpr float ATT_RESET_GUARD_LEAD_CAP_DEG = 7.0f;
 
 	// 【法向BPN】比例导航系数 N。
-	static constexpr float PN_N = 3.0f;
+	static constexpr float PN_N = 3.2f; // V23.14B: modest +6.7% clean-geometry PN authority
 	// 【法向BPN】正式飞行commissioning缩放。当前1.0，正式BPN不再额外缩小。
 	// RIG stage1/2/3不使用此参数；1.0f代表完整正式BPN权限。
 	// static constexpr float FLIGHT_COMMISSIONING_GAIN = 0.25f;
@@ -1070,26 +1435,68 @@ private:
 	// 【法向BPN】法向加速度绝对上限 [m/s^2]。
 	// static constexpr float BPN_ACCEL_MAX = 12.0f;
 	// static constexpr float BPN_ACCEL_MAX = 4.0f;
-	static constexpr float BPN_ACCEL_MAX = 12.0f;
+	static constexpr float BPN_ACCEL_MAX = 18.0f; // V23.14B: stronger sustained far/mid-field turning authority
+	static constexpr float TERMINAL_BPN_ACCEL_MAX = 30.0f; // V23.14B: modest terminal lateral-authority increase
+	static constexpr float TERMINAL_GUARD_BPN_ACCEL_MIN = 25.0f; // V23.14B: retain anti-hunting while preserving slightly more terminal turn authority
+	static constexpr float TERMINAL_PN_N_MAX = 4.00f; // V23.14B: terminal-only PN gain boost; normal PN_N=3.2
+	static constexpr float TERMINAL_EXEC_ATT_ERR_START_DEG = 8.0f; // full extra terminal authority below this tracking error
+	static constexpr float TERMINAL_EXEC_ATT_ERR_FULL_DEG = 16.0f; // extra authority strongly reduced above this tracking error
+	static constexpr float TERMINAL_EXEC_EXTRA_MIN_SCALE = 0.25f; // never make terminal boost a hard on/off switch
+
+	// V23.14-SMOOTH A/B switches. Keep the later code/diagnostics compiled but remove these two
+	// extra vertical command sources from the formal control path to recover the V23.08 topology.
+	static constexpr bool VERTICAL_CORRIDOR_ENABLED = false;
+	static constexpr bool TERMINAL_VERTICAL_PATH_ENABLED = false;
+
+	// V23.11 unified vertical approach corridor (mode agnostic).  This is NOT a fixed downward command.
+	// It only trims excessive UPWARD AXIAL speed-hold contribution in the far/mid field; BPN vertical authority
+	// is preserved, the trim is heavily bounded, and terminal urgency releases it smoothly to zero.
+	static constexpr float VERTICAL_CORRIDOR_MARGIN_FAR_DEG = 0.0f;
+	static constexpr float VERTICAL_CORRIDOR_MARGIN_TERMINAL_DEG = 0.0f;
+	// V23.11: soft axial-only climb corridor.  Do not touch BPN vertical authority.
+	static constexpr float VERTICAL_CORRIDOR_GAMMA_DEADBAND_DEG = 1.50f;
+	static constexpr float VERTICAL_CORRIDOR_FULL_SPAN_DEG = 6.0f;
+	static constexpr float VERTICAL_CORRIDOR_MAX_AXIAL_SUPPRESS_FAR = 0.10f; // V23.11 round-2: very soft far-field trim; terminal releases to zero
+	static constexpr float VERTICAL_CORRIDOR_MAX_AXIAL_SUPPRESS_TERMINAL = 0.0f;
+	static constexpr float VERTICAL_CORRIDOR_ATTACK_TAU = 0.12f;
+	static constexpr float VERTICAL_CORRIDOR_RELEASE_TAU = 0.25f;
+	static constexpr float VERTICAL_CORRIDOR_LEAD_BASE_MS = 90.0f;
+
+	// V23.12 terminal vertical flight-path convergence assist.  Unlike the old total-Z corridor this
+	// never commands a fixed altitude bias and never scales the complete Z acceleration.  It adds a small
+	// acceleration normal to the CURRENT velocity in the vertical plane so gamma_up follows LOS elevation.
+	// This directly attacks below/above-target near misses while minimally changing speed magnitude.
+	static constexpr float TERMINAL_VERTICAL_PATH_GATE_BASE = 0.70f; // V23.13: early high-speed path alignment, terminal blends to full authority
+	static constexpr float TERMINAL_VERTICAL_PATH_GATE_START = 0.15f;
+	static constexpr float TERMINAL_VERTICAL_PATH_GATE_FULL = 0.50f;
+	static constexpr float TERMINAL_VERTICAL_PATH_ERROR_DEADBAND_DEG = 0.50f;
+	static constexpr float TERMINAL_VERTICAL_PATH_TRACK_TAU = 0.35f;
+	static constexpr float TERMINAL_VERTICAL_PATH_ACCEL_MAX = 4.0f; // V23.13: speed-scaled symmetric up/down path assist
+	static constexpr float TERMINAL_VERTICAL_PATH_FILTER_TAU = 0.12f;
 
 	// ============================================================
 	// 【BPN调参】闭合速度 Vc（直接决定法向BPN幅值 PN_N * Vc * LOS_rate）
 	// ============================================================
 
-	static constexpr float VC_FALLBACK = 10.0f;
-	static constexpr float VC_MAX = 25.0f;
+	// V22.08U3 tail-chase mission prior: target fixed-wing ground speed is approximately 28m/s.
+	// Use true RELATIVE closure for PN rather than treating the target as stationary.
+	static constexpr float VC_FALLBACK = 5.0f; // conservative tail-chase closure fallback when velocity source is temporarily invalid
+	static constexpr float VC_MAX = 26.0f; // V23.04: diagnostics/estimator can represent ~20m/s closure at 48 vs 28m/s target
+	static constexpr float BPN_VC_GAIN_MAX = 20.0f; // V23.09: keep terminal closure gain bounded; mode-neutral floor fixes head-on startup without overdriving PN
+	static constexpr float BPN_VC_MODELESS_FLOOR_SCALE = 0.60f; // V23.11: earlier mode-neutral closure authority; 18~20m/s PN Vc caps remain unchanged
 
-	// V22.01 fixed-wing tracking: target velocity is unknown, therefore do NOT guess Vt.
-	// Equivalent target model for control is Vt_NED=[0,0,0], so Vc_est = Va_NED dot LOS_NED.
-	// The former balloon-only [0,0,-3]m/s compensation is explicitly disabled.
-	static constexpr bool TARGET_VELOCITY_COMPENSATION_ENABLED = false;
-	static constexpr float TARGET_CLIMB_SPEED_MPS = 0.0f; // compatibility field; inactive when compensation=false
-	// static constexpr float VC_FALLBACK = 20.0f;
-	// static constexpr float VC_MAX = 120.0f;
-	static constexpr float VC_LPF_TAU_RISE = 0.12f;
-	static constexpr float VC_LPF_TAU_FALL = 0.03f;
-	// V22.01: when all velocity sources are unavailable, blend toward fixed fallback rather than step to it.
-	static constexpr float VC_FALLBACK_BLEND_TAU = 0.35f;
+	static constexpr bool TARGET_VELOCITY_COMPENSATION_ENABLED = true;
+	static constexpr float TAILCHASE_TARGET_SPEED_MPS = 28.0f;
+	// At low own-aircraft speed, LOS horizontal direction is the best available tail-chase track prior.
+	// As own speed builds and the pursuit settles, blend toward own horizontal track direction.
+	static constexpr float TAILCHASE_DIR_BLEND_SPEED_START = 6.0f;  // m/s
+	static constexpr float TAILCHASE_DIR_BLEND_SPEED_FULL = 18.0f;  // m/s
+	static constexpr float TARGET_CLIMB_SPEED_MPS = 0.0f; // current target prior assumes approximately level fixed-wing flight
+	static constexpr float VC_LPF_TAU_RISE = 0.16f; // avoid sudden PN gain rise if target-track prior changes
+	static constexpr float VC_LPF_TAU_FALL = 0.05f; // reduce gain promptly when true closure collapses
+	// V22.08S: true no-source fallback is deliberately slow.  Normal 20s handover uses the
+	// vector fallback below and therefore does not step directly to VC_FALLBACK.
+	static constexpr float VC_FALLBACK_BLEND_TAU = 1.20f;
 
 	// ============================================================
 	// V21.11 EKF速度失效时的短时IMU惯导速度回退
@@ -1098,14 +1505,21 @@ private:
 	// 只作为短时速度参考，绝不作为长期导航解。
 	// ============================================================
 	static constexpr uint64_t IMU_ACCEL_TIMEOUT_US = 100000ULL;
-	static constexpr uint64_t IMU_VEL_FALLBACK_MAX_US = 6000000ULL; // V22.01: 最多6s纯IMU积分
+	static constexpr uint64_t IMU_VEL_FALLBACK_MAX_US = 20000000ULL; // V22.08S: no-GPS guidance may use strapdown velocity for 20s
+	static constexpr uint64_t IMU_FALLBACK_ANCHOR_START_US = 8000000ULL;  // build a low-noise 10s reference over 8~10s
+	static constexpr uint64_t IMU_FALLBACK_ANCHOR_FREEZE_US = 10000000ULL;
+	static constexpr float IMU_FALLBACK_ANCHOR_LPF_TAU = 0.80f;
+	static constexpr float IMU_FALLBACK_TRACK_TAU = 2.50f; // 10~20s slow tracking for fallback target
+	static constexpr float IMU_FALLBACK_SPEED_DELTA_MAX = 3.0f; // fallback speed stays within +/-3m/s of the 10s anchor
+	static constexpr float IMU_FALLBACK_HANDOVER_TAU = 1.20f; // after 20s, smooth vector handover
+	static constexpr float AXIAL_ACCEL_LONGTERM_FALLBACK = 5.0f; // long-term no-absolute-velocity cap after 20s
 	static constexpr float IMU_ACCEL_LPF_TAU = 0.040f;              // 40ms，抑制振动积分漂移
 	static constexpr float IMU_ACCEL_MAX_NORM = 35.0f;              // m/s^2，异常脉冲限幅
-	static constexpr float IMU_VELOCITY_MAX = 35.0f;                // m/s，防积分发散
+	static constexpr float IMU_VELOCITY_MAX = 56.0f; // V23.04: preserve observability above 51m/s hard-speed guard
 	static constexpr float IMU_DT_MIN = 0.001f;
 	static constexpr float IMU_DT_MAX = 0.080f;
-	// V22.01: EKF/IMU速度不可用时，轴向能力从当前值平滑退到3m/s^2，避免5->3瞬时台阶。
-	static constexpr float AXIAL_DEGRADED_BLEND_TAU = 0.35f;
+	// True total velocity loss still degrades smoothly; normal 20s fallback uses AXIAL_ACCEL_LONGTERM_FALLBACK instead.
+	static constexpr float AXIAL_DEGRADED_BLEND_TAU = 1.20f;
 
 	// ============================================================
 	// V21.14 EKF速度reset保护：reset/单帧大跳变后，短时保持连续的IMU惯导速度，
@@ -1121,16 +1535,40 @@ private:
 	static constexpr float EKF_REACQUIRE_MAX_DIFF_MPS = 2.5f;          // EKF/IMU速度差<=2.5m/s允许正常回切
 	static constexpr float EKF_REACQUIRE_FORCE_MAX_DIFF_MPS = 5.0f;    // 超过GUARD_MAX后也仅在差<=5m/s时允许强制回切
 
+
+	// ============================================================
+	// V23.05 continuous multi-source guidance velocity fusion
+	// ============================================================
+	static constexpr uint64_t GPS_VEL_TIMEOUT_US = 300000ULL;
+	static constexpr float VEL_PAIR_CONSISTENCY_GATE_MPS = 6.0f;
+	static constexpr float GUID_VEL_CORR_TAU = 0.45f;
+	static constexpr float GUID_VEL_CORR_ACCEL_MAX = 6.0f; // observation correction only
+	static constexpr float GUID_VEL_PRED_ACCEL_MAX = 65.0f; // V23.13: headroom for 50m/s-class high-thrust transient
+	static constexpr float GUID_SPEED_SLEW_UP_MPS2 = 20.0f;
+	static constexpr float GUID_SPEED_SLEW_DOWN_MPS2 = 25.0f;
+	static constexpr uint64_t EKF_REACQUIRE_HOLD_US = 500000ULL;
+	static constexpr float VEL_CONF_DROP_TAU = 0.25f;
+	static constexpr float VEL_CONF_RECOVER_TAU = 1.00f;
+	static constexpr float VEL_CONF_AXIAL_MIN = 16.0f;
+	static constexpr float VEL_CONF_AXIAL_FILTER_TAU = 0.25f;
+
+	static constexpr float GPS_SATS_ZERO = 4.0f;
+	static constexpr float GPS_SATS_FULL = 7.0f;
+	static constexpr float GPS_EPH_FULL_M = 3.0f;
+	static constexpr float GPS_EPH_ZERO_M = 8.0f;
+	static constexpr float GPS_SVAR_FULL_MPS = 1.5f;
+	static constexpr float GPS_SVAR_ZERO_MPS = 3.5f;
+
 	// ============================================================
 	// 【BPN调参】轴向速度目标 / 快速靠近速度管理
 	//
-	// <=0.05rad/s -> 25m/s
-	//  0.05~0.15  -> 25 -> 24m/s
-	//  0.15~0.35  -> 24 -> 22m/s
-	//  0.35~0.60  -> 22 -> 20m/s
-	// >=0.60      -> 20m/s
-	//
-	// 28m/s为当前名义硬速度保护上限；26m/s开始硬制动。
+	// U4 high-speed tail chase:
+	// <=0.05rad/s -> 44m/s
+	//  0.05~0.15  -> 44 -> 43m/s
+	//  0.15~0.35  -> 43 -> 42m/s
+	//  0.35~0.60  -> 42 -> 40m/s
+	// >=0.60      -> 40m/s
+	// V23.13: 50m/s-class target; 53m/s hard protection and 51.5m/s progressive hard braking.
 	// ============================================================
 
 	// Stable:
@@ -1140,11 +1578,11 @@ private:
 	// static constexpr float GUIDANCE_SPEED_MIN = 6.0f;
 	// static constexpr float GUIDANCE_SPEED_HARD_LIMIT = 12.0f;
 
-	static constexpr float GUIDANCE_SPEED_CRUISE = 25.0f;
-	static constexpr float GUIDANCE_SPEED_MID_1 = 24.0f;
-	static constexpr float GUIDANCE_SPEED_MID_2 = 22.0f;
-	static constexpr float GUIDANCE_SPEED_MIN = 20.0f;
-	static constexpr float GUIDANCE_SPEED_HARD_LIMIT = 28.0f;
+	static constexpr float GUIDANCE_SPEED_CRUISE = 50.0f;
+	static constexpr float GUIDANCE_SPEED_MID_1 = 50.0f;
+	static constexpr float GUIDANCE_SPEED_MID_2 = 48.0f;
+	static constexpr float GUIDANCE_SPEED_MIN = 45.0f;
+	static constexpr float GUIDANCE_SPEED_HARD_LIMIT = 53.0f;
 
 	// NOW:
 	// static constexpr float GUIDANCE_SPEED_CRUISE = 120.0f;
@@ -1167,19 +1605,35 @@ private:
 	// V21.3：消除0.35rad/s处13->6m/s阶跃；0.35~0.60rad/s连续降到GUIDANCE_SPEED_MIN。
 	static constexpr float LOS_RATE_SPEED_POINT_4 = 0.60f;
 
-	// 在目标速度前4m/s开始逐渐收掉轴向加速。
-	static constexpr float SPEED_ACCEL_TAPER_BAND = 4.0f;
+	// V22.08S-speed35: 在目标速度前6m/s开始逐渐收掉轴向加速，优先“提前松加速”而不是过速后猛刹。
+	static constexpr float SPEED_ACCEL_TAPER_BAND = 5.0f; // retained for diagnostics/legacy comments; V23.04 uses closed-loop axial command below
+
+	// V23.04 flight-log-calibrated high-speed axial control.
+	// Combined fit from the two EKF-valid flights: dV/dt ~= 0.906*a_cmd - 0.0191*V^2,
+	// therefore command-domain drag feedforward coefficient k/eta ~= 0.02110 1/m.
+	static constexpr float AXIAL_DRAG_FF_K_CMD = 0.02110f; // a_ff [m/s^2] = K * V^2
+	static constexpr float AXIAL_SPEED_KP_UP = 2.0f;       // [1/s], positive speed error
+	static constexpr float AXIAL_SPEED_KP_DOWN = 8.0f;     // [1/s], overspeed unloads axial thrust quickly
+	static constexpr float AXIAL_CMD_FILTER_TAU = 0.10f;   // smooth thrust-vector demand without adding large phase lag
+	static constexpr float SPEED_TARGET_RISE_RATE_MPS2 = 3.0f; // V23.14-SMOOTH: restore V23.08 target ramp
+	static constexpr float SPEED_TARGET_FALL_RATE_MPS2 = 1.5f; // V23.14-SMOOTH: restore V23.08 slow release to suppress pumping
+	static constexpr float BPN_AUTH_TERMINAL_MAX_SCALE = 0.90f; // terminal urgency cannot fully defeat slew-gap governor
+	static constexpr float AXIAL_TRACK_BLEND_SPEED_START_MPS = 25.0f;
+	static constexpr float AXIAL_TRACK_BLEND_SPEED_FULL_MPS = 40.0f;
+	static constexpr float AXIAL_TRACK_BLEND_LOS_RATE_START = 0.12f;
+	static constexpr float AXIAL_TRACK_BLEND_LOS_RATE_FULL = 0.45f;
+	static constexpr float AXIAL_TRACK_BLEND_MAX = 0.90f; // unload the large speed-hold vector from rapidly rotating terminal LOS
 	// static constexpr float SPEED_ACCEL_TAPER_BAND = 5.0f;
 
-	// 一旦超过动态目标速度就开始主动制动。
-	static constexpr float SPEED_BRAKE_DEADBAND = 0.0f;
-	static constexpr float SPEED_BRAKE_KP = 3.0f;
-	static constexpr float SPEED_BRAKE_ACCEL_MAX = 6.0f;
+	// U4: normal speed brake; 1.0m/s deadband reduces accelerate-brake hunting around target speed.
+	static constexpr float SPEED_BRAKE_DEADBAND = 0.8f;
+	static constexpr float SPEED_BRAKE_KP = 2.0f;
+	static constexpr float SPEED_BRAKE_ACCEL_MAX = 8.0f; // V23.14-SMOOTH: V23.08 value
 
-	// 26m/s开始渐进硬制动；达到/超过28m/s名义硬上限时直接使用最大硬制动。
-	static constexpr float HARD_SPEED_BRAKE_START = 26.0f;
-	static constexpr float HARD_SPEED_BRAKE_KP = 4.0f;
-	static constexpr float HARD_SPEED_BRAKE_ACCEL_MAX = 8.0f;
+	// V23.13: 51.5m/s starts progressive hard braking; 53m/s reaches the hard-speed protection region.
+	static constexpr float HARD_SPEED_BRAKE_START = 51.5f;
+	static constexpr float HARD_SPEED_BRAKE_KP = 3.0f;
+	static constexpr float HARD_SPEED_BRAKE_ACCEL_MAX = 12.0f; // V23.14-SMOOTH: V23.08 value
 
 	// static constexpr float HARD_SPEED_BRAKE_START = 121.0f;
 	// static constexpr float HARD_SPEED_BRAKE_KP = 5.0f;
@@ -1193,7 +1647,7 @@ private:
 	// 【BPN调参】总推力预算上限
 	// ============================================================
 
-	static constexpr float GUIDANCE_THRUST_LIMIT = 0.50f;
+	static constexpr float GUIDANCE_THRUST_LIMIT = 0.95f;
 	// V21.3：高度保护介入时绝不能把可用推力预算从正常BPN的0.50反向降低。
 	// 当前先保持与正常BPN相同的0.50预算；后续若日志证明需要更多掉高恢复余量，可再单独提高。
 	static constexpr float ALT_FLOOR_THRUST_LIMIT = GUIDANCE_THRUST_LIMIT;
@@ -1259,6 +1713,22 @@ private:
 	static constexpr float CENTERING_ASSIST_FULL_DEG = 3.50f;
 	static constexpr float CENTERING_ASSIST_MIN_LOS_RATE = 0.10f; // rad/s
 
+	// ============================================================
+	// V22.07 mechanical gimbal unloading
+	//
+	// V22.05 centering removes target-vs-gimbal boresight image miss.  This independent term removes
+	// gimbal-boresight-vs-airframe-zero-boresight mechanical offset so the airframe progressively
+	// carries more of the pointing task and the stabilized gimbal can return toward its center.
+	// It is deliberately weak relative to BPN_MAX and is projected perpendicular to target LOS.
+	// ============================================================
+	static constexpr float GIMBAL_UNLOAD_START_DEG = 25.0f;      // V23.14-SMOOTH: V23.08 start
+	static constexpr float GIMBAL_UNLOAD_FULL_DEG = 50.0f;       // V23.14-SMOOTH: V23.08 full point
+	static constexpr float GIMBAL_UNLOAD_GAIN = 2.8f;            // V23.14-SMOOTH: V23.08 gain
+	static constexpr float GIMBAL_UNLOAD_MAX = 1.80f;            // V23.14-SMOOTH: V23.08 max authority
+	static constexpr float GIMBAL_UNLOAD_LPF_TAU = 0.35f;        // V23.14-SMOOTH: restore V23.08 slower unload LPF
+	static constexpr float GIMBAL_UNLOAD_MISS_FULL_DEG = 2.0f;  // full unload when image tracking error is small
+	static constexpr float GIMBAL_UNLOAD_MISS_ZERO_DEG = 6.0f;  // fade to zero during large miss/reacquisition
+
 
 	static constexpr float GUIDANCE_ATTITUDE_LEAD_MAX_DEG = 65.0f;
 	static constexpr float GUIDANCE_ATTITUDE_LEAD_MAX_RAD = GUIDANCE_ATTITUDE_LEAD_MAX_DEG * M_PI_F / 180.f;
@@ -1272,7 +1742,7 @@ private:
 	// V21.7过渡期专用lead限制；正式BPN使用GUIDANCE_ATTITUDE_LEAD_MAX_DEG（当前65deg）。
 	static constexpr float CLEARANCE_ATTITUDE_LEAD_MAX_DEG = 8.0f;
 	static constexpr float TRANSITION_ATTITUDE_LEAD_START_DEG = 8.0f;
-	static constexpr float TRANSITION_ATTITUDE_LEAD_END_DEG = 10.0f;
+	static constexpr float TRANSITION_ATTITUDE_LEAD_END_DEG = 12.0f;
 
 	// ============================================================
 	// RELEASE高度底线保护
@@ -1315,8 +1785,8 @@ private:
 	// 越靶判定
 	// ============================================================
 
-	static constexpr float MISS_ARM_VC = 8.0f;
-	static constexpr float MISS_TRIGGER_VC = -3.0f;
+	static constexpr float MISS_ARM_VC = 4.0f; // U4 high-speed tail-chase pass-detection arm threshold
+	static constexpr float MISS_TRIGGER_VC = -2.0f; // negative relative closure sustained => target has passed / geometry reversed
 	static constexpr float MISS_MIN_SPEED = 5.0f;
 	static constexpr uint64_t MISS_TRIGGER_HOLD_US = 120000;
 
@@ -1366,10 +1836,12 @@ private:
 	// SITL仍使用vehicle_target_los；真机直接使用CGTD070驱动发布的cgtd070_status。
 	uORB::Subscription _los_sub{ORB_ID(vehicle_target_los)};
 	uORB::Subscription _cgtd070_status_sub{ORB_ID(cgtd070_status)};
+	uORB::Subscription _target_range_sub{ORB_ID(vehicle_target_range)};
 	uORB::Subscription _attitude_sub{ORB_ID(vehicle_attitude)};
 	uORB::Subscription _angular_velocity_sub{ORB_ID(vehicle_angular_velocity)};
 	uORB::Subscription _vehicle_acceleration_sub{ORB_ID(vehicle_acceleration)};
 	uORB::Subscription _local_position_sub{ORB_ID(vehicle_local_position)};
+	uORB::Subscription _gps_position_sub{ORB_ID(vehicle_gps_position)};
 	uORB::Subscription _vehicle_status_sub{ORB_ID(vehicle_status)};
 	uORB::Subscription _manual_control_sub{ORB_ID(manual_control_setpoint)};
 	uORB::Subscription _vehicle_rates_setpoint_sub{ORB_ID(vehicle_rates_setpoint)};
@@ -1381,6 +1853,7 @@ private:
 
 	uORB::Publication<vehicle_attitude_setpoint_s> _attitude_setpoint_pub{ORB_ID(vehicle_attitude_setpoint)};
 	uORB::Publication<vehicle_guidance_acceleration_s> _guidance_accel_pub{ORB_ID(vehicle_guidance_acceleration)};
+	uORB::Publication<vehicle_command_s> _vehicle_command_pub{ORB_ID(vehicle_command)};
 	uORB::Publication<pn_guidance_los_diag_s> _pn_guidance_los_diag_pub{ORB_ID(pn_guidance_los_diag)};
 	uORB::Publication<pn_guidance_guidance_diag_s> _pn_guidance_guidance_diag_pub{ORB_ID(pn_guidance_guidance_diag)};
 	uORB::Publication<pn_guidance_control_diag_s> _pn_guidance_control_diag_pub{ORB_ID(pn_guidance_control_diag)};
@@ -1393,10 +1866,12 @@ private:
 	// _los是pn_guidance内部统一LOS缓存：SITL直接拷贝vehicle_target_los，真机由Cgtd070Status转换填充。
 	vehicle_target_los_s _los{};
 	cgtd070_status_s _cgtd070_status{};
+	vehicle_target_range_s _target_range{};
 	vehicle_attitude_s _attitude{};
 	vehicle_angular_velocity_s _angular_velocity{};
 	vehicle_acceleration_s _vehicle_acceleration{};
 	vehicle_local_position_s _local_position{};
+	sensor_gps_s _gps_position{};
 	vehicle_status_s _vehicle_status{};
 	manual_control_setpoint_s _manual_control{};
 	vehicle_rates_setpoint_s _vehicle_rates_setpoint{};
@@ -1427,6 +1902,16 @@ private:
 	uint64_t _state_enter_time{0};
 	uint64_t _last_los_rx_time{0};
 	uint64_t _last_body_rate_rx_time{0};
+
+	// U4 target-range / stand-off braking state. Range source is intentionally separate from monocular LOS.
+	uint64_t _last_target_range_rx_time{0};
+	uint64_t _last_target_range_filter_time{0};
+	bool _target_range_initialized{false};
+	float _target_range_filtered_m{0.f};
+	float _target_closing_filtered_mps{0.f}; // positive = closing
+	float _proximity_axial_cmd_mps2{0.f};
+	float _proximity_vc_des_mps{0.f};
+	bool _proximity_guard_active{false};
 
 	// 【V21修改】惯性LOS-rate结构仍为IMG + gimbal motion + body gyro；真机IMG已改为PX4根据direct miss历史自行重构。
 	// 不再把完整LOS的20ms单帧位置差分作为BPN主角速度来源，以降低真机云台角/脱靶角量化噪声。
@@ -1511,12 +1996,24 @@ private:
 	float _gimbal_geometry_load{0.f};
 	float _gimbal_dynamic_load{0.f};
 	float _gimbal_control_load{0.f};
+	float _gimbal_control_load_scheduled{0.f}; // V22.08 fast-attack / slow-release scheduling state
 	float _gimbal_load_raw{0.f};
 	float _gimbal_load{0.f};
 	GimbalLoadState _gimbal_load_state{GimbalLoadState::NORMAL};
 	float _gimbal_supervisor_axial_cap{AXIAL_ACCEL_MAX};
 	float _gimbal_supervisor_slew_cap_deg_s{GUIDANCE_ATTITUDE_SLEW_HIGH_DEG_S};
 	float _gimbal_supervisor_lead_cap_deg{GUIDANCE_ATTITUDE_LEAD_MAX_DEG};
+
+	// V22.07 mechanical gimbal-unload state.  Filtering is kept in Body coordinates so an EKF yaw
+	// reference reset cannot rotate a stale NED unload vector into a false physical command.
+	Vector3f _gimbal_unload_assist_body_filtered{0.f, 0.f, 0.f};
+	Vector3f _gimbal_unload_assist_ned{0.f, 0.f, 0.f};
+	uint64_t _gimbal_unload_last_update_time{0};
+	float _last_gimbal_unload_norm{0.f};
+	float _last_gimbal_unload_offaxis_deg{0.f};
+	float _last_gimbal_unload_miss_deg{0.f};
+	bool _gimbal_unload_active{false};
+
 	// 【V20.5修改】三项现在直接参与惯性LOS-rate融合；fused_raw保留低通前结果用于BENCH/HW诊断。
 	Vector3f _los_dot_image_body{0.f, 0.f, 0.f};
 	Vector3f _los_dot_gimbal_body{0.f, 0.f, 0.f};
@@ -1524,7 +2021,20 @@ private:
 	Vector3f _los_dot_fused_raw_body{0.f, 0.f, 0.f};
 	// V22.02 keeps LPF state separate from the final notched formal LOS-rate used by BPN.
 	Vector3f _los_dot_inertial_lpf_body{0.f, 0.f, 0.f};
-	Vector3f _los_dot_inertial_body{0.f, 0.f, 0.f};
+	Vector3f _los_dot_inertial_unguarded_body{0.f, 0.f, 0.f}; // V22.08 post-notch formal rate before guard
+	Vector3f _los_dot_inertial_body{0.f, 0.f, 0.f};           // V22.08 guarded formal rate used by prediction/BPN
+	Vector3f _los_rate_guard_state_body{0.f, 0.f, 0.f};
+	bool _los_rate_guard_initialized{false};
+	bool _los_rate_guard_active{false};
+	float _los_rate_guard_accel_limit{LOS_RATE_GUARD_ACCEL_CLEAN};
+	float _los_rate_guard_condition{0.f};
+	float _los_rate_guard_confidence{1.f};
+	float _los_rate_guard_stress{0.f};
+	float _los_rate_guard_raw_step{0.f};
+	float _los_rate_guard_used_step{0.f};
+	float _pn_gain_effective{PN_N};
+	float _bpn_accel_cap_effective{BPN_ACCEL_MAX};
+	float _bpn_vc_gain_used{0.f};
 	bool _los_rate_filter_initialized{false};
 	bool _los_rate_notch_initialized{false};
 	Vector3f _los_rate_notch_x1{0.f, 0.f, 0.f};
@@ -1610,12 +2120,14 @@ private:
 
 	uint64_t _target_loss_start_time{0};
 	bool _target_loss_hold_logged{false};
+	bool _target_loss_coast_logged{false};
 
 	float _last_los_attitude_sync_dt_s{0.f};
 	bool _last_valid_guidance_cmd_valid{false};
 	uint64_t _last_valid_guidance_cmd_time{0};
 	Vector3f _last_valid_guidance_accel_ned{0.f, 0.f, 0.f};
 	Vector3f _last_valid_guidance_bpn_body{0.f, 0.f, 0.f};
+	Vector3f _last_valid_guidance_bpn_ned{0.f, 0.f, 0.f}; // V23.06: inertial copy used by short target-loss coast
 
 	// 最近一次manual_control_setpoint更新时间；只用于RC RELEASE输入新鲜度判断。
 	uint64_t _last_manual_control_rx_time{0};
@@ -1631,6 +2143,14 @@ private:
 	uint8_t _guidance_release_nav_state{0};
 	uint64_t _last_rc_override_warn_time{0};
 	uint64_t _last_thrust_setpoint_rx_time{0};
+
+	// V23.10 target-loss -> mc_pos_control restart -> PX4 RTL handover state.
+	bool _rtl_handover_active{false};
+	bool _rtl_mc_pos_ready{false};
+	uint64_t _rtl_handover_start_time{0};
+	uint64_t _rtl_last_request_time{0};
+	uint64_t _rtl_last_mc_pos_start_attempt_time{0};
+	uint8_t _rtl_request_count{0};
 
 	// RC RELEASE互锁状态全部由Run()工作队列维护。
 	// low_seen：ARM进入WAIT_RELEASE以后是否已经确认过一次安全低位。
@@ -1728,6 +2248,18 @@ private:
 	uint64_t _imu_velocity_last_sample_time{0};
 	uint64_t _last_accel_rx_time{0};
 
+	// V22.08S long-term no-GPS velocity fallback.  The vector is built from IMU velocity,
+	// anchored around 10s, allowed to track slowly until 20s, then frozen and blended in.
+	Vector3f _imu_fallback_anchor10_ned{0.f, 0.f, 0.f};
+	Vector3f _imu_fallback_target_ned{0.f, 0.f, 0.f};
+	Vector3f _imu_fallback_output_ned{0.f, 0.f, 0.f};
+	bool _imu_fallback_anchor10_initialized{false};
+	bool _imu_fallback_anchor10_valid{false};
+	bool _imu_fallback_target_valid{false};
+	bool _longterm_velocity_fallback_active{false};
+	uint64_t _imu_fallback_last_update_time{0};
+	float _longterm_velocity_fallback_blend{0.f};
+
 	// V21.14: EKF reset/velocity jump continuity guard.
 	bool _ekf_velocity_guard_active{false};
 	bool _ekf_velocity_blend_active{false};
@@ -1738,6 +2270,28 @@ private:
 	float _last_ekf_imu_velocity_diff{NAN};
 	uint64_t _last_local_position_rx_time{0};
 
+
+	// V23.05: continuous guidance-velocity fusion.  Sources never directly replace the output state.
+	Vector3f _guidance_velocity_fused_ned{0.f, 0.f, 0.f};
+	bool _guidance_velocity_fused_initialized{false};
+	Vector3f _fusion_last_imu_velocity_ned{0.f, 0.f, 0.f};
+	bool _fusion_imu_delta_initialized{false};
+	uint64_t _guidance_velocity_fused_last_update_time{0};
+	float _guidance_speed_control{0.f};
+	bool _guidance_speed_control_initialized{false};
+	uint64_t _guidance_speed_control_last_update_time{0};
+	float _velocity_confidence{0.f};
+	float _velocity_confidence_raw{0.f};
+	float _velocity_confidence_axial_cap{VEL_CONF_AXIAL_MIN};
+	float _vel_weight_ekf{0.f};
+	float _vel_weight_gps{0.f};
+	float _vel_weight_imu{0.f};
+	float _vel_diff_ekf_gps{NAN};
+	float _vel_diff_ekf_imu{NAN};
+	float _vel_diff_gps_imu{NAN};
+	uint64_t _last_gps_rx_time{0};
+	uint64_t _ekf_reacquire_consistent_start_time{0};
+
 	bool _had_positive_closing{false};
 	uint64_t _negative_closing_start_time{0};
 
@@ -1747,6 +2301,9 @@ private:
 
 	float _last_los_rate_mag{0.f};
 	float _last_speed_target{GUIDANCE_SPEED_CRUISE};
+	uint64_t _speed_target_last_update_time{0};
+	float _axial_speed_cmd_filtered{0.f};
+	uint64_t _axial_speed_cmd_last_update_time{0};
 	float _last_speed_axial_scale{1.f};
 	float _last_speed_brake{0.f};
 	float _last_axial_limit_cmd{AXIAL_ACCEL_MAX};
@@ -1806,6 +2363,39 @@ private:
 	float _last_axial_used{0.f};
 	float _last_bpn_norm_raw{0.f};
 	float _last_bpn_norm_used{0.f};
+	// V22.08S magnitude-only control-authority matching diagnostics/state.
+	float _bpn_authority_scale{1.f};
+	float _bpn_authority_att_gap_deg{0.f};
+	bool _bpn_authority_active{false};
+	uint64_t _bpn_authority_last_update_time{0};
+
+	// V22.08T terminal/body-catch-up diagnostics.
+	float _terminal_response_urgency{0.f};
+	float _terminal_miss_urgency{0.f};
+	float _terminal_catchup_urgency{0.f};
+	float _terminal_gain_urgency{0.f};
+	float _terminal_modelless_authority_urgency{0.f}; // V23.12: gain/cap authority only; never used by lead predictor
+	float _vertical_corridor_urgency{0.f};
+	float _vertical_corridor_correction_mps2{0.f};
+	float _vertical_corridor_gamma_error_deg{0.f};
+	float _terminal_vertical_path_accel_filtered{0.f};
+	float _terminal_vertical_path_error_deg{0.f};
+	float _terminal_guard_relax{0.f};
+	uint64_t _terminal_catch_hold_until{0};
+	uint64_t _terminal_gain_hold_until{0};
+	uint64_t _terminal_urgency_last_update_time{0};
+	float _bpn_vc_gain_cap_target{BPN_VC_GAIN_CRUISE};
+	float _bpn_vc_gain_cap_scheduled{BPN_VC_GAIN_CRUISE};
+	uint64_t _bpn_vc_gain_cap_last_update_time{0};
+	float _terminal_slew_floor_deg_s{GUIDANCE_ATTITUDE_SLEW_DEG_S};
+	float _terminal_lead_floor_deg{0.f};
+	bool _terminal_response_active{false};
+	float _thrust_sync_correction_filtered{0.f};
+	uint64_t _thrust_sync_last_update_time{0};
+	bool _thrust_sync_filter_initialized{false};
+	float _thrust_output_smoothed{0.f};
+	uint64_t _thrust_output_last_update_time{0};
+	bool _thrust_output_filter_initialized{false};
 	float _last_predicted_thrust{0.f};
 	float _last_bpn_scale{1.f};
 
@@ -2198,19 +2788,32 @@ private:
 		       || _state == GuidanceState::TRANSITION;
 	}
 
+	void reset_rtl_handover()
+	{
+		_rtl_handover_active = false;
+		_rtl_mc_pos_ready = false;
+		_rtl_handover_start_time = 0;
+		_rtl_last_request_time = 0;
+		_rtl_last_mc_pos_start_attempt_time = 0;
+		_rtl_request_count = 0;
+	}
+
 	void reset_rc_override_latch()
 	{
 		_rc_override_latched = false;
 		_guidance_release_nav_state_valid = false;
 		_guidance_release_nav_state = 0;
 		_last_rc_override_warn_time = 0;
+		reset_rtl_handover();
 	}
 
 	void latch_rc_override(const uint64_t now, const char *reason)
 	{
+		// V23.10 hard arbitration rule: after any ownership change, no delayed RTL retry may fire.
+		reset_rtl_handover();
 		if (!_rc_override_latched) {
 			_rc_override_latched = true;
-			PX4_WARN("RC OVERRIDE LATCHED: %s; pn_guidance yields attitude setpoint until DISARM", reason);
+			PX4_WARN("CONTROL OVERRIDE LATCHED: %s; pn_guidance yields attitude setpoint until DISARM", reason);
 		}
 		_last_rc_override_warn_time = now;
 	}
@@ -2222,8 +2825,7 @@ private:
 			return;
 		}
 
-		// RELEASE建立nav_state基线后，无论当前处于CLEARANCE/TRANSITION/BPN还是SAFE_HOVER，
-		// 都持续监视人工接管，直到DISARM清除基线与override latch。
+		// RELEASE以后始终监视控制所有权；RC人工姿态/Acro永远优先于BPN与自动RTL。
 		if (_rc_override_latched || !_guidance_release_nav_state_valid) {
 			return;
 		}
@@ -2233,10 +2835,145 @@ private:
 			return;
 		}
 
-		// RELEASE之后任何Commander nav_state变化都视为飞手/系统级模式接管。
+		// Our own RTL request was accepted. Do NOT yield yet: mc_pos_control is intentionally still stopped.
+		// process_rtl_handover() will synchronously start it first, then latch ownership transfer.
+		if (_rtl_handover_active
+		    && _vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_RTL) {
+			return;
+		}
+
+		// Any other Commander nav_state change after RELEASE is also an ownership change.
 		if (_guidance_release_nav_state_valid
 		    && _vehicle_status.nav_state != _guidance_release_nav_state) {
 			latch_rc_override(now, "vehicle nav_state changed after RELEASE");
+		}
+	}
+
+	bool start_mc_pos_control_for_rtl()
+	{
+		char arg0[] = "mc_pos_control";
+		char arg_start[] = "start";
+		char *argv_start[] = {arg0, arg_start, nullptr};
+		const int start_ret = mc_pos_control_main(2, argv_start);
+
+		if (start_ret == PX4_OK) {
+			PX4_WARN("RTL handover: mc_pos_control start OK");
+			return true;
+		}
+
+		// Starting an already-running module may return an error; confirm with its standard status command.
+		char arg0_status[] = "mc_pos_control";
+		char arg_status[] = "status";
+		char *argv_status[] = {arg0_status, arg_status, nullptr};
+		const int status_ret = mc_pos_control_main(2, argv_status);
+
+		if (status_ret == PX4_OK) {
+			PX4_WARN("RTL handover: mc_pos_control already running");
+			return true;
+		}
+
+		PX4_ERR("RTL handover: mc_pos_control start failed ret=%d status=%d; keep SAFE_HOVER",
+			 start_ret, status_ret);
+		return false;
+	}
+
+	void publish_rtl_request(const uint64_t now)
+	{
+		vehicle_command_s cmd{};
+		cmd.timestamp = now;
+		cmd.param1 = NAN;
+		cmd.param2 = NAN;
+		cmd.param3 = NAN;
+		cmd.param4 = NAN;
+		cmd.param5 = NAN;
+		cmd.param6 = NAN;
+		cmd.param7 = NAN;
+		cmd.command = vehicle_command_s::VEHICLE_CMD_NAV_RETURN_TO_LAUNCH;
+		cmd.target_system = 1;
+		cmd.target_component = 1;
+		cmd.source_system = 1;
+		cmd.source_component = 1;
+		cmd.confirmation = _rtl_request_count;
+		cmd.from_external = false;
+		_vehicle_command_pub.publish(cmd);
+
+		_rtl_last_request_time = now;
+		if (_rtl_request_count < UINT8_MAX) { ++_rtl_request_count; }
+		PX4_WARN("RTL handover: request RTL #%u", (unsigned)_rtl_request_count);
+	}
+
+	void begin_target_loss_rtl_handover(const uint64_t now, const char *reason)
+	{
+		// Keep pn_guidance in its existing safe braking controller until Commander actually enters RTL.
+		reset_rtl_handover();
+		enter_safe_hover(now, reason);
+
+		if (!TARGET_LOSS_RTL_ENABLE || !armed()) { return; }
+
+		_rtl_handover_active = true;
+		_rtl_handover_start_time = now;
+		_rtl_mc_pos_ready = false;
+
+		PX4_WARN("RTL handover armed: keep mc_pos_control STOPPED, hold SAFE_HOVER %ums, then request PX4 RTL; RC manual takeover remains highest priority",
+			 (unsigned)(RTL_REQUEST_DELAY_US / 1000ULL));
+	}
+
+	void process_rtl_handover(const uint64_t now)
+	{
+		if (!_rtl_handover_active) { return; }
+
+		if (!armed()) {
+			reset_rtl_handover();
+			return;
+		}
+
+		// Redundant hard guard: never start mc_pos_control or publish/retry RTL after pilot takeover.
+		if (_rc_override_latched || rc_manual_attitude_owner_active(now)) {
+			if (!_rc_override_latched && rc_manual_attitude_owner_active(now)) {
+				latch_rc_override(now, "Manual/Stabilized/Acro RC mode during RTL handover");
+			}
+			return;
+		}
+
+		const uint64_t elapsed = now >= _rtl_handover_start_time ? now - _rtl_handover_start_time : 0;
+
+		// IMPORTANT for this aircraft: mc_pos_control was deliberately stopped before AUX1 because otherwise it competes
+		// with pn_guidance. Therefore keep it stopped until Commander itself has switched nav_state to AUTO_RTL.
+		if (_vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_RTL) {
+			const bool start_due = (_rtl_last_mc_pos_start_attempt_time == 0)
+				|| (now >= _rtl_last_mc_pos_start_attempt_time
+				    && now - _rtl_last_mc_pos_start_attempt_time >= RTL_MC_POS_START_RETRY_US);
+
+			if (start_due && !_rtl_mc_pos_ready) {
+				_rtl_last_mc_pos_start_attempt_time = now;
+				_rtl_mc_pos_ready = start_mc_pos_control_for_rtl();
+			}
+
+			if (_rtl_mc_pos_ready) {
+				// start() returned only after mc_pos_control init succeeded. Yield pn_guidance immediately afterwards.
+				latch_rc_override(now, "AUTO RTL confirmed and mc_pos_control ready; yield to PX4 Navigator/position controller");
+			} else if (_rtl_last_mc_pos_start_attempt_time == now) {
+				PX4_ERR("RTL nav_state active but mc_pos_control is not ready; pn_guidance keeps SAFE_HOVER and will retry start");
+			}
+
+			return;
+		}
+
+		// Commander has not entered RTL yet. Keep pn_guidance SAFE_HOVER; never start mc_pos_control in this phase.
+		if (elapsed > RTL_ACCEPT_TIMEOUT_US) {
+			PX4_ERR("RTL request timeout after %.0fms; cancel requests, keep mc_pos_control stopped, remain SAFE_HOVER",
+				 (double)elapsed * 1e-3);
+			reset_rtl_handover();
+			return;
+		}
+
+		if (elapsed < RTL_REQUEST_DELAY_US) { return; }
+
+		const bool retry_due = (_rtl_last_request_time == 0)
+			|| (now >= _rtl_last_request_time && now - _rtl_last_request_time >= RTL_REQUEST_RETRY_US);
+
+		if (retry_due && _rtl_request_count < RTL_MAX_REQUESTS) {
+			publish_rtl_request(now);
 		}
 	}
 
@@ -2637,6 +3374,43 @@ private:
 		return q_out;
 	}
 
+
+	void reset_thrust_output_smoother()
+	{
+		_thrust_output_smoothed = 0.f;
+		_thrust_output_last_update_time = 0;
+		_thrust_output_filter_initialized = false;
+	}
+
+	float smooth_final_thrust(const float target_in, const uint64_t now, const bool bypass)
+	{
+		const float target = math::constrain(target_in, MIN_THRUST, MAX_THRUST);
+
+		if (bypass || !_thrust_output_filter_initialized || !PX4_ISFINITE(_thrust_output_smoothed)) {
+			_thrust_output_smoothed = target;
+			_thrust_output_last_update_time = now;
+			_thrust_output_filter_initialized = true;
+			return target;
+		}
+
+		float dt = LOOP_INTERVAL_US * 1e-6f;
+		if (_thrust_output_last_update_time > 0 && now > _thrust_output_last_update_time) {
+			dt = math::constrain((float)(now - _thrust_output_last_update_time) * 1e-6f, 0.001f, 0.10f);
+		}
+		_thrust_output_last_update_time = now;
+
+		// First-order target smoothing, then asymmetric slew limiting. The two limits act on different failure modes:
+		// PT1 suppresses small cyclic pumping; slew limiting prevents a large single-cycle collective jump.
+		const float alpha = math::constrain(dt / (THRUST_OUTPUT_SMOOTH_TAU + dt), 0.f, 1.f);
+		const float filtered_target = _thrust_output_smoothed + alpha * (target - _thrust_output_smoothed);
+		float delta = filtered_target - _thrust_output_smoothed;
+		delta = math::constrain(delta,
+			-THRUST_OUTPUT_SLEW_DOWN_PER_S * dt,
+			 THRUST_OUTPUT_SLEW_UP_PER_S * dt);
+		_thrust_output_smoothed = math::constrain(_thrust_output_smoothed + delta, MIN_THRUST, MAX_THRUST);
+		return _thrust_output_smoothed;
+	}
+
 	void constrain_xy(Vector3f &accel, const float max_xy) const
 	{
 		const float norm_xy = sqrtf(accel(0) * accel(0) + accel(1) * accel(1));
@@ -2734,50 +3508,239 @@ private:
 		       && PX4_ISFINITE(_imu_velocity_ned(2));
 	}
 
+	float unit_ramp(const float x, const float zero, const float full) const
+	{
+		if (!PX4_ISFINITE(x) || full <= zero) { return 0.f; }
+		return math::constrain((x - zero) / (full - zero), 0.f, 1.f);
+	}
+
+	float inverse_unit_ramp(const float x, const float full, const float zero) const
+	{
+		if (!PX4_ISFINITE(x) || zero <= full) { return 0.f; }
+		return 1.f - math::constrain((x - full) / (zero - full), 0.f, 1.f);
+	}
+
+	bool gps_velocity_fresh(const uint64_t now) const
+	{
+		return _last_gps_rx_time > 0 && now >= _last_gps_rx_time
+		       && now - _last_gps_rx_time <= GPS_VEL_TIMEOUT_US
+		       && _gps_position.vel_ned_valid
+		       && _gps_position.fix_type >= 3
+		       && PX4_ISFINITE(_gps_position.vel_n_m_s)
+		       && PX4_ISFINITE(_gps_position.vel_e_m_s)
+		       && PX4_ISFINITE(_gps_position.vel_d_m_s);
+	}
+
+	float gps_velocity_quality(const uint64_t now) const
+	{
+		if (!gps_velocity_fresh(now)) { return 0.f; }
+		const float w_sat = unit_ramp((float)_gps_position.satellites_used, GPS_SATS_ZERO, GPS_SATS_FULL);
+		const float w_eph = inverse_unit_ramp(_gps_position.eph, GPS_EPH_FULL_M, GPS_EPH_ZERO_M);
+		const float w_svar = inverse_unit_ramp(_gps_position.s_variance_m_s, GPS_SVAR_FULL_MPS, GPS_SVAR_ZERO_MPS);
+		return math::constrain(w_sat * w_eph * w_svar, 0.f, 1.f);
+	}
+
+	Vector3f gps_velocity_ned() const
+	{
+		return Vector3f{_gps_position.vel_n_m_s, _gps_position.vel_e_m_s, _gps_position.vel_d_m_s};
+	}
+
+	void reset_guidance_velocity_fusion()
+	{
+		_guidance_velocity_fused_ned.zero();
+		_guidance_velocity_fused_initialized = false;
+		_fusion_last_imu_velocity_ned.zero();
+		_fusion_imu_delta_initialized = false;
+		_guidance_velocity_fused_last_update_time = 0;
+		_guidance_speed_control = 0.f;
+		_guidance_speed_control_initialized = false;
+		_guidance_speed_control_last_update_time = 0;
+		_velocity_confidence = 0.f;
+		_velocity_confidence_raw = 0.f;
+		_velocity_confidence_axial_cap = VEL_CONF_AXIAL_MIN;
+		_vel_weight_ekf = 0.f;
+		_vel_weight_gps = 0.f;
+		_vel_weight_imu = 0.f;
+		_vel_diff_ekf_gps = NAN;
+		_vel_diff_ekf_imu = NAN;
+		_vel_diff_gps_imu = NAN;
+		_ekf_reacquire_consistent_start_time = 0;
+	}
+
+	void update_guidance_speed_control(const uint64_t now)
+	{
+		if (!_guidance_velocity_fused_initialized) {
+			_guidance_speed_control_initialized = false;
+			return;
+		}
+		const float target = _guidance_velocity_fused_ned.norm();
+		if (!PX4_ISFINITE(target)) {
+			_guidance_speed_control_initialized = false;
+			return;
+		}
+		float dt = LOOP_INTERVAL_US * 1e-6f;
+		if (_guidance_speed_control_last_update_time > 0 && now > _guidance_speed_control_last_update_time) {
+			dt = math::constrain((float)(now - _guidance_speed_control_last_update_time) * 1e-6f, 0.001f, 0.10f);
+		}
+		_guidance_speed_control_last_update_time = now;
+		if (!_guidance_speed_control_initialized) {
+			_guidance_speed_control = target;
+			_guidance_speed_control_initialized = true;
+			return;
+		}
+		const float delta = target - _guidance_speed_control;
+		const float up = GUID_SPEED_SLEW_UP_MPS2 * dt;
+		const float down = GUID_SPEED_SLEW_DOWN_MPS2 * dt;
+		_guidance_speed_control += math::constrain(delta, -down, up);
+	}
+
+	void update_guidance_velocity_fusion(const uint64_t now)
+	{
+		float dt = LOOP_INTERVAL_US * 1e-6f;
+		if (_guidance_velocity_fused_last_update_time > 0 && now > _guidance_velocity_fused_last_update_time) {
+			dt = math::constrain((float)(now - _guidance_velocity_fused_last_update_time) * 1e-6f, 0.001f, 0.10f);
+		}
+		_guidance_velocity_fused_last_update_time = now;
+
+		const bool ekf_ok = velocity_valid();
+		const bool imu_ok = imu_velocity_available();
+		const float gps_q = gps_velocity_quality(now);
+		const bool gps_ok = gps_q > 0.01f;
+		const Vector3f ekf_v = ekf_ok ? Vector3f{_local_position.vx, _local_position.vy, _local_position.vz} : Vector3f{0.f,0.f,0.f};
+		const Vector3f gps_v = gps_ok ? gps_velocity_ned() : Vector3f{0.f,0.f,0.f};
+		const Vector3f imu_v = imu_ok ? _imu_velocity_ned : Vector3f{0.f,0.f,0.f};
+
+		_vel_diff_ekf_gps = (ekf_ok && gps_ok) ? (ekf_v - gps_v).norm() : NAN;
+		_vel_diff_ekf_imu = (ekf_ok && imu_ok) ? (ekf_v - imu_v).norm() : NAN;
+		_vel_diff_gps_imu = (gps_ok && imu_ok) ? (gps_v - imu_v).norm() : NAN;
+
+		// IMU is the propagation source.  EKF/GPS are observations only.
+		if (!_guidance_velocity_fused_initialized) {
+			if (gps_ok) {
+				_guidance_velocity_fused_ned = gps_v;
+			} else if (ekf_ok && !_ekf_velocity_guard_active) {
+				_guidance_velocity_fused_ned = ekf_v;
+			} else if (imu_ok) {
+				_guidance_velocity_fused_ned = imu_v;
+			} else {
+				update_guidance_speed_control(now);
+				return;
+			}
+			_guidance_velocity_fused_initialized = true;
+		}
+
+		// Predict from the actual independent IMU-integrator increment.  This avoids double-integrating
+		// a stale acceleration sample if vehicle_acceleration did not update exactly once per guidance cycle.
+		if (imu_ok) {
+			if (!_fusion_imu_delta_initialized) {
+				_fusion_last_imu_velocity_ned = imu_v;
+				_fusion_imu_delta_initialized = true;
+			} else {
+				Vector3f dv_imu = imu_v - _fusion_last_imu_velocity_ned;
+				_fusion_last_imu_velocity_ned = imu_v;
+				const float dv_norm = dv_imu.norm();
+				const float dv_max = GUID_VEL_PRED_ACCEL_MAX * dt;
+				if (PX4_ISFINITE(dv_norm) && dv_norm > dv_max && dv_norm > FLT_EPSILON) {
+					dv_imu *= dv_max / dv_norm;
+				}
+				_guidance_velocity_fused_ned += dv_imu;
+			}
+		} else {
+			_fusion_imu_delta_initialized = false;
+		}
+
+		const bool ekf_independent = ekf_ok && !_local_position.dead_reckoning;
+		float w_ekf = (ekf_ok && !_ekf_velocity_guard_active) ? (ekf_independent ? 1.0f : 0.25f) : 0.f;
+		float w_gps = gps_ok ? gps_q : 0.f;
+		float w_imu = imu_ok ? 0.55f : 0.f;
+
+		const bool eg_agree = ekf_ok && gps_ok && PX4_ISFINITE(_vel_diff_ekf_gps)
+			&& _vel_diff_ekf_gps <= VEL_PAIR_CONSISTENCY_GATE_MPS;
+		const bool ei_agree = ekf_ok && imu_ok && PX4_ISFINITE(_vel_diff_ekf_imu)
+			&& _vel_diff_ekf_imu <= VEL_PAIR_CONSISTENCY_GATE_MPS;
+		const bool gi_agree = gps_ok && imu_ok && PX4_ISFINITE(_vel_diff_gps_imu)
+			&& _vel_diff_gps_imu <= VEL_PAIR_CONSISTENCY_GATE_MPS;
+
+		// Two-against-one rejection.  This is the V23.05 response to the logged EKF=55, GPS~28, IMU~32 event.
+		if (gi_agree && !eg_agree && !ei_agree) {
+			w_ekf = 0.f;
+		} else if (eg_agree && !ei_agree && !gi_agree) {
+			w_imu = 0.10f;
+		} else if (ei_agree && !eg_agree && !gi_agree) {
+			w_gps *= 0.10f;
+		}
+
+		Vector3f obs{0.f,0.f,0.f};
+		float wsum = 0.f;
+		if (w_ekf > 0.f) { obs += ekf_v * w_ekf; wsum += w_ekf; }
+		if (w_gps > 0.f) { obs += gps_v * w_gps; wsum += w_gps; }
+		// IMU is already used in propagation, so give it only a light observation weight to avoid double-counting.
+		if (w_imu > 0.f) { obs += imu_v * (0.25f * w_imu); wsum += 0.25f * w_imu; }
+		_vel_weight_ekf = w_ekf;
+		_vel_weight_gps = w_gps;
+		_vel_weight_imu = w_imu;
+
+		if (wsum > 0.01f) {
+			obs /= wsum;
+			Vector3f corr = obs - _guidance_velocity_fused_ned;
+			const float alpha = math::constrain(dt / (GUID_VEL_CORR_TAU + dt), 0.f, 1.f);
+			corr *= alpha;
+			const float corr_norm = corr.norm();
+			const float corr_max = GUID_VEL_CORR_ACCEL_MAX * dt;
+			if (PX4_ISFINITE(corr_norm) && corr_norm > corr_max && corr_norm > FLT_EPSILON) {
+				corr *= corr_max / corr_norm;
+			}
+			_guidance_velocity_fused_ned += corr;
+		}
+
+		// Confidence is intentionally conservative when only dead-reckoned/inertial information remains.
+		float conf_raw = 0.f;
+		if (ekf_independent && gps_ok && imu_ok && eg_agree && ei_agree && gi_agree) {
+			conf_raw = 1.f;
+		} else if (eg_agree) {
+			conf_raw = fmaxf(conf_raw, 0.80f + 0.20f * gps_q);
+		} else if (gi_agree) {
+			conf_raw = fmaxf(conf_raw, 0.55f + 0.35f * gps_q);
+		} else if (ei_agree && ekf_independent && !_ekf_velocity_guard_active) {
+			conf_raw = fmaxf(conf_raw, 0.70f);
+		}
+		if (gps_ok) { conf_raw = fmaxf(conf_raw, 0.60f * gps_q); }
+		if (ekf_independent && !_ekf_velocity_guard_active) { conf_raw = fmaxf(conf_raw, 0.55f); }
+		else if (ekf_ok && !_ekf_velocity_guard_active) { conf_raw = fmaxf(conf_raw, 0.35f); }
+		if (imu_ok) { conf_raw = fmaxf(conf_raw, 0.30f); }
+		_velocity_confidence_raw = math::constrain(conf_raw, 0.f, 1.f);
+		const float conf_tau = _velocity_confidence_raw < _velocity_confidence ? VEL_CONF_DROP_TAU : VEL_CONF_RECOVER_TAU;
+		const float conf_alpha = math::constrain(dt / (conf_tau + dt), 0.f, 1.f);
+		_velocity_confidence += conf_alpha * (_velocity_confidence_raw - _velocity_confidence);
+		_velocity_confidence = math::constrain(_velocity_confidence, 0.f, 1.f);
+
+		const float cap_target = lerp(VEL_CONF_AXIAL_MIN, AXIAL_ACCEL_MAX, _velocity_confidence);
+		const float cap_alpha = math::constrain(dt / (VEL_CONF_AXIAL_FILTER_TAU + dt), 0.f, 1.f);
+		_velocity_confidence_axial_cap += cap_alpha * (cap_target - _velocity_confidence_axial_cap);
+		_velocity_confidence_axial_cap = math::constrain(_velocity_confidence_axial_cap, VEL_CONF_AXIAL_MIN, AXIAL_ACCEL_MAX);
+
+		update_guidance_speed_control(now);
+	}
+
 	bool get_guidance_velocity_ned(Vector3f &velocity_ned, bool *using_imu = nullptr) const
 	{
-		// V21.14: EKF reset保护优先级高于“EKF valid”标志。
-		// reset后的EKF即便仍然声明v_xy/v_z valid，也可能已经发生参考系/速度跳变；
-		// 在保护窗口内继续使用连续的IMU积分速度，回切阶段再与EKF平滑融合。
-		if (_ekf_velocity_guard_active) {
-			if (!imu_velocity_available()) {
-				// reset保护期间IMU速度也不可用时，不直接相信可能刚跳变的EKF；
-				// 返回false让上层退到固定VC_FALLBACK。
-				if (using_imu) { *using_imu = false; }
-				return false;
-			}
-
-			if (_ekf_velocity_blend_active && velocity_valid()) {
-				const Vector3f ekf_velocity{_local_position.vx, _local_position.vy, _local_position.vz};
-				const float a = math::constrain(_ekf_velocity_blend_alpha, 0.f, 1.f);
-				velocity_ned = _imu_velocity_ned * (1.f - a) + ekf_velocity * a;
-				if (using_imu) { *using_imu = a < 0.999f; }
-				return true;
-			}
-
-			velocity_ned = _imu_velocity_ned;
-			if (using_imu) { *using_imu = true; }
+		if (_guidance_velocity_fused_initialized
+		    && PX4_ISFINITE(_guidance_velocity_fused_ned(0))
+		    && PX4_ISFINITE(_guidance_velocity_fused_ned(1))
+		    && PX4_ISFINITE(_guidance_velocity_fused_ned(2))) {
+			velocity_ned = _guidance_velocity_fused_ned;
+			if (using_imu) { *using_imu = _vel_weight_imu > 0.f; }
 			return true;
 		}
-
-		if (velocity_valid()) {
-			velocity_ned = Vector3f{_local_position.vx, _local_position.vy, _local_position.vz};
-			if (using_imu) { *using_imu = false; }
-			return true;
-		}
-
-		if (imu_velocity_available()) {
-			velocity_ned = _imu_velocity_ned;
-			if (using_imu) { *using_imu = true; }
-			return true;
-		}
-
 		if (using_imu) { *using_imu = false; }
 		return false;
 	}
 
 	float get_guidance_speed() const
 	{
+		if (_guidance_speed_control_initialized && PX4_ISFINITE(_guidance_speed_control)) {
+			return _guidance_speed_control;
+		}
 		Vector3f velocity_ned;
 		if (!get_guidance_velocity_ned(velocity_ned)) { return NAN; }
 		return velocity_ned.norm();
@@ -2792,13 +3755,13 @@ private:
 
 	const char *guidance_velocity_source_name() const
 	{
-		if (_ekf_velocity_guard_active) {
-			if (!imu_velocity_available()) { return "FIXED_RST"; }
-			return _ekf_velocity_blend_active ? "EKF_BLEND" : "IMU_RST";
-		}
-		if (velocity_valid()) { return "EKF"; }
-		if (imu_velocity_available()) { return "IMU"; }
-		return "FIXED";
+		return _guidance_velocity_fused_initialized ? "FUSED" : "NONE";
+	}
+
+	uint8_t guidance_velocity_source_code() const
+	{
+		// V23.05: 5 = continuous fused guidance velocity.  Individual source trust is carried by weights/confidence.
+		return _guidance_velocity_fused_initialized ? 5u : 0u;
 	}
 
 	void reset_ekf_velocity_guard()
@@ -2810,6 +3773,7 @@ private:
 		_ekf_velocity_blend_start_time = 0;
 		_ekf_velocity_blend_alpha = 0.f;
 		_last_ekf_imu_velocity_diff = NAN;
+		_ekf_reacquire_consistent_start_time = 0;
 	}
 
 	void seed_imu_velocity(const Vector3f &velocity_ned, const uint64_t now, const bool from_ekf)
@@ -2855,7 +3819,11 @@ private:
 			return;
 		}
 
-		seed_imu_velocity(seed, now, true);
+		// V23.05: preserve an already-running independent IMU integrator across EKF resets.
+		// Only seed it when it does not exist yet; otherwise a bad EKF jump would contaminate the predictor.
+		if (!imu_velocity_available()) {
+			seed_imu_velocity(seed, now, true);
+		}
 		_ekf_velocity_guard_active = true;
 		_ekf_velocity_blend_active = false;
 		_ekf_velocity_guard_timeout_warned = false;
@@ -2863,6 +3831,7 @@ private:
 		_ekf_velocity_blend_start_time = 0;
 		_ekf_velocity_blend_alpha = 0.f;
 		_last_ekf_imu_velocity_diff = NAN;
+		_ekf_reacquire_consistent_start_time = 0;
 
 		PX4_WARN("EKF VEL GUARD START reason=%s seed=[%.2f %.2f %.2f] hold=%.2fs max=%.2fs",
 			 reason ? reason : "unknown",
@@ -2879,56 +3848,50 @@ private:
 		}
 
 		const uint64_t elapsed = now - _ekf_velocity_guard_start_time;
-
-		if (_ekf_velocity_blend_active) {
-			if (_ekf_velocity_blend_start_time == 0 || now < _ekf_velocity_blend_start_time) {
-				_ekf_velocity_blend_start_time = now;
-			}
-
-			const float blend_t = (float)(now - _ekf_velocity_blend_start_time);
-			_ekf_velocity_blend_alpha = math::constrain(
-				blend_t / (float)EKF_RESET_BLEND_BACK_US, 0.f, 1.f);
-
-			if (_ekf_velocity_blend_alpha >= 0.999f) {
-				PX4_INFO("EKF VEL GUARD END blend complete diff=%.2fm/s",
-					 (double)_last_ekf_imu_velocity_diff);
-				reset_ekf_velocity_guard();
-			}
+		if (elapsed < EKF_RESET_IMU_HOLD_US || !velocity_valid()) {
+			_ekf_reacquire_consistent_start_time = 0;
 			return;
 		}
 
-		if (elapsed < EKF_RESET_IMU_HOLD_US) {
-			return;
+		Vector3f reference;
+		bool ref_valid = false;
+		if (_guidance_velocity_fused_initialized) {
+			reference = _guidance_velocity_fused_ned;
+			ref_valid = true;
+		} else if (gps_velocity_fresh(now)) {
+			reference = gps_velocity_ned();
+			ref_valid = true;
+		} else if (imu_velocity_available()) {
+			reference = _imu_velocity_ned;
+			ref_valid = true;
 		}
-
-		if (!velocity_valid() || !imu_velocity_available()) {
-			if (elapsed >= EKF_RESET_GUARD_MAX_US && !velocity_valid()) {
-				// EKF仍无效时结束“reset专用”标志，但普通IMU fallback继续按V22.01的6s逻辑工作。
-				PX4_WARN("EKF VEL GUARD timeout with EKF invalid; continue normal IMU fallback");
-				reset_ekf_velocity_guard();
-			}
+		if (!ref_valid) {
+			_ekf_reacquire_consistent_start_time = 0;
 			return;
 		}
 
 		const Vector3f ekf_velocity{_local_position.vx, _local_position.vy, _local_position.vz};
-		_last_ekf_imu_velocity_diff = (ekf_velocity - _imu_velocity_ned).norm();
+		_last_ekf_imu_velocity_diff = (ekf_velocity - reference).norm();
 		const bool consistent = PX4_ISFINITE(_last_ekf_imu_velocity_diff)
 			&& _last_ekf_imu_velocity_diff <= EKF_REACQUIRE_MAX_DIFF_MPS;
-		const bool force_reacquire = elapsed >= EKF_RESET_GUARD_MAX_US
-			&& PX4_ISFINITE(_last_ekf_imu_velocity_diff)
-			&& _last_ekf_imu_velocity_diff <= EKF_REACQUIRE_FORCE_MAX_DIFF_MPS;
 
-		if (consistent || force_reacquire) {
-			_ekf_velocity_blend_active = true;
-			_ekf_velocity_blend_start_time = now;
-			_ekf_velocity_blend_alpha = 0.f;
-			PX4_INFO("EKF VEL GUARD BLEND start diff=%.2fm/s forced=%d duration=%.2fs",
-				 (double)_last_ekf_imu_velocity_diff, (int)force_reacquire,
-				 (double)(EKF_RESET_BLEND_BACK_US * 1e-6f));
-		} else if (elapsed >= EKF_RESET_GUARD_MAX_US && !_ekf_velocity_guard_timeout_warned) {
-			_ekf_velocity_guard_timeout_warned = true;
-			PX4_WARN("EKF VEL GUARD keeps IMU: EKF/IMU diff %.2fm/s > %.2f",
-				 (double)_last_ekf_imu_velocity_diff, (double)EKF_REACQUIRE_FORCE_MAX_DIFF_MPS);
+		if (consistent) {
+			if (_ekf_reacquire_consistent_start_time == 0) {
+				_ekf_reacquire_consistent_start_time = now;
+			}
+			if (now >= _ekf_reacquire_consistent_start_time
+			    && now - _ekf_reacquire_consistent_start_time >= EKF_REACQUIRE_HOLD_US) {
+				PX4_INFO("EKF VEL GUARD END stable diff=%.2fm/s hold=%.2fs",
+					 (double)_last_ekf_imu_velocity_diff, (double)(EKF_REACQUIRE_HOLD_US * 1e-6f));
+				reset_ekf_velocity_guard();
+			}
+		} else {
+			_ekf_reacquire_consistent_start_time = 0;
+			if (elapsed >= EKF_RESET_GUARD_MAX_US && !_ekf_velocity_guard_timeout_warned) {
+				_ekf_velocity_guard_timeout_warned = true;
+				PX4_WARN("EKF VEL GUARD keeps EKF weight zero: diff %.2fm/s > %.2f",
+					 (double)_last_ekf_imu_velocity_diff, (double)EKF_REACQUIRE_MAX_DIFF_MPS);
+			}
 		}
 	}
 
@@ -2942,34 +3905,149 @@ private:
 		_imu_velocity_seeded_from_ekf = false;
 		_imu_velocity_anchor_time = 0;
 		_imu_velocity_last_sample_time = 0;
+		_imu_fallback_anchor10_ned.zero();
+		_imu_fallback_target_ned.zero();
+		_imu_fallback_output_ned.zero();
+		_imu_fallback_anchor10_initialized = false;
+		_imu_fallback_anchor10_valid = false;
+		_imu_fallback_target_valid = false;
+		_longterm_velocity_fallback_active = false;
+		_imu_fallback_last_update_time = 0;
+		_longterm_velocity_fallback_blend = 0.f;
 		reset_ekf_velocity_guard();
+	}
+
+	void reset_longterm_velocity_fallback_state()
+	{
+		_imu_fallback_anchor10_ned.zero();
+		_imu_fallback_target_ned.zero();
+		_imu_fallback_output_ned.zero();
+		_imu_fallback_anchor10_initialized = false;
+		_imu_fallback_anchor10_valid = false;
+		_imu_fallback_target_valid = false;
+		_longterm_velocity_fallback_active = false;
+		_imu_fallback_last_update_time = 0;
+		_longterm_velocity_fallback_blend = 0.f;
+	}
+
+	void update_longterm_fallback_blend(const uint64_t now, const bool active)
+	{
+		float dt = LOOP_INTERVAL_US * 1e-6f;
+		if (_imu_fallback_last_update_time > 0 && now > _imu_fallback_last_update_time) {
+			dt = math::constrain((float)(now - _imu_fallback_last_update_time) * 1e-6f, 0.001f, 0.10f);
+		}
+		_imu_fallback_last_update_time = now;
+		const float target = active ? 1.f : 0.f;
+		const float alpha = math::constrain(dt / (IMU_FALLBACK_HANDOVER_TAU + dt), 0.f, 1.f);
+		_longterm_velocity_fallback_blend += alpha * (target - _longterm_velocity_fallback_blend);
+		_longterm_velocity_fallback_blend = math::constrain(_longterm_velocity_fallback_blend, 0.f, 1.f);
+	}
+
+	void update_imu_fallback_anchor(const uint64_t now, const float dt)
+	{
+		if (!_imu_velocity_initialized || _imu_velocity_anchor_time == 0 || now < _imu_velocity_anchor_time
+		    || !PX4_ISFINITE(_imu_velocity_ned(0)) || !PX4_ISFINITE(_imu_velocity_ned(1))
+		    || !PX4_ISFINITE(_imu_velocity_ned(2))) {
+			return;
+		}
+
+		const uint64_t age_us = now - _imu_velocity_anchor_time;
+		if (age_us < IMU_FALLBACK_ANCHOR_START_US) { return; }
+
+		if (age_us <= IMU_FALLBACK_ANCHOR_FREEZE_US) {
+			if (!_imu_fallback_anchor10_initialized) {
+				_imu_fallback_anchor10_ned = _imu_velocity_ned;
+				_imu_fallback_anchor10_initialized = true;
+			} else {
+				const float alpha = math::constrain(dt / (IMU_FALLBACK_ANCHOR_LPF_TAU + dt), 0.f, 1.f);
+				_imu_fallback_anchor10_ned += alpha * (_imu_velocity_ned - _imu_fallback_anchor10_ned);
+			}
+			_imu_fallback_target_ned = _imu_fallback_anchor10_ned;
+			_imu_fallback_target_valid = true;
+			return;
+		}
+
+		if (!_imu_fallback_anchor10_valid) {
+			if (!_imu_fallback_anchor10_initialized) { _imu_fallback_anchor10_ned = _imu_velocity_ned; }
+			_imu_fallback_anchor10_valid = true;
+			_imu_fallback_target_ned = _imu_fallback_anchor10_ned;
+			_imu_fallback_target_valid = true;
+		}
+
+		// 10~20s: let the future fallback follow slowly, but keep its speed close to the 10s reference.
+		const float alpha = math::constrain(dt / (IMU_FALLBACK_TRACK_TAU + dt), 0.f, 1.f);
+		_imu_fallback_target_ned += alpha * (_imu_velocity_ned - _imu_fallback_target_ned);
+		const float anchor_speed = _imu_fallback_anchor10_ned.norm();
+		float fb_speed = _imu_fallback_target_ned.norm();
+		if (PX4_ISFINITE(anchor_speed) && PX4_ISFINITE(fb_speed) && fb_speed > FLT_EPSILON) {
+			const float min_speed = fmaxf(anchor_speed - IMU_FALLBACK_SPEED_DELTA_MAX, 0.f);
+			const float max_speed = fminf(anchor_speed + IMU_FALLBACK_SPEED_DELTA_MAX, IMU_VELOCITY_MAX);
+			const float bounded_speed = math::constrain(fb_speed, min_speed, fmaxf(max_speed, min_speed));
+			_imu_fallback_target_ned *= bounded_speed / fb_speed;
+		}
+		_imu_fallback_target_valid = true;
+	}
+
+	void activate_or_update_longterm_velocity_fallback(const uint64_t now)
+	{
+		if (!_imu_fallback_target_valid) {
+			_longterm_velocity_fallback_active = false;
+			update_longterm_fallback_blend(now, false);
+			return;
+		}
+
+		if (!_longterm_velocity_fallback_active) {
+			_longterm_velocity_fallback_active = true;
+			_imu_fallback_output_ned = _imu_velocity_ned; // continuity at the 20s handover
+		}
+
+		update_longterm_fallback_blend(now, true);
+		const float dt = LOOP_INTERVAL_US * 1e-6f;
+		const float alpha = math::constrain(dt / (IMU_FALLBACK_HANDOVER_TAU + dt), 0.f, 1.f);
+		_imu_fallback_output_ned += alpha * (_imu_fallback_target_ned - _imu_fallback_output_ned);
 	}
 
 	void update_imu_velocity_estimator(const uint64_t now)
 	{
-		// 先推进reset保护/回切状态机。保护有效期间，即使EKF仍声明velocity_valid，
-		// 也禁止每周期把IMU速度重新锚定到已经跳变的新EKF速度。
+		// V23.05: IMU is a continuously-running independent predictor after launch.
+		// EKF/GPS only correct _guidance_velocity_fused_ned; they never overwrite this integrator each cycle.
 		update_ekf_velocity_guard_state(now);
 
-		if (!_ekf_velocity_guard_active && velocity_valid()) {
-			seed_imu_velocity(Vector3f{_local_position.vx, _local_position.vy, _local_position.vz}, now, true);
-			return;
-		}
-
-		// 如果起飞前EKF速度就无效，WAIT_RELEASE/未解锁阶段可以安全假设飞机静止，
-		// 每周期把0m/s作为最新锚点；RELEASE后不再清零，转为纯IMU短时积分。
-		if (!_ekf_velocity_guard_active
-		    && (!armed() || (_state == GuidanceState::WAIT_RELEASE && !_launch_sequence_complete))) {
+		if (!armed() || (_state == GuidanceState::WAIT_RELEASE && !_launch_sequence_complete)) {
+			reset_longterm_velocity_fallback_state();
 			seed_imu_velocity(Vector3f{0.f, 0.f, 0.f}, now, false);
 			return;
 		}
 
-		if (!_imu_velocity_initialized || _imu_velocity_anchor_time == 0
-		    || now < _imu_velocity_anchor_time
-		    || now - _imu_velocity_anchor_time > IMU_VEL_FALLBACK_MAX_US) {
+		if (!_imu_velocity_initialized) {
+			if (_guidance_velocity_fused_initialized) {
+				seed_imu_velocity(_guidance_velocity_fused_ned, now, false);
+			} else if (gps_velocity_fresh(now)) {
+				seed_imu_velocity(gps_velocity_ned(), now, false);
+			} else if (velocity_valid() && !_ekf_velocity_guard_active) {
+				seed_imu_velocity(Vector3f{_local_position.vx, _local_position.vy, _local_position.vz}, now, true);
+			} else {
+				_imu_velocity_valid = false;
+				return;
+			}
+		}
+
+		// 如果起飞前EKF速度就无效，WAIT_RELEASE/未解锁阶段可以安全假设飞机静止，
+		// RELEASE后不再清零，转为独立IMU积分。
+
+		if (!_imu_velocity_initialized || _imu_velocity_anchor_time == 0 || now < _imu_velocity_anchor_time) {
 			_imu_velocity_valid = false;
 			return;
 		}
+
+		if (now - _imu_velocity_anchor_time > IMU_VEL_FALLBACK_MAX_US) {
+			_imu_velocity_valid = false;
+			activate_or_update_longterm_velocity_fallback(now);
+			return;
+		}
+
+		_longterm_velocity_fallback_active = false;
+		update_longterm_fallback_blend(now, false);
 
 		if (_last_accel_rx_time == 0 || now < _last_accel_rx_time
 		    || now - _last_accel_rx_time > IMU_ACCEL_TIMEOUT_US || !attitude_valid()) {
@@ -3035,6 +4113,7 @@ private:
 			_imu_velocity_ned *= IMU_VELOCITY_MAX / speed;
 		}
 		_imu_velocity_valid = true;
+		update_imu_fallback_anchor(now, dt);
 	}
 
 
@@ -3136,16 +4215,26 @@ private:
 		_gimbal_control_load = math::constrain(
 			_gimbal_dynamic_load * (1.f + 0.35f * _gimbal_geometry_load), 0.f, 1.f);
 
+		// V22.08: protect quickly but release authority slowly.  The raw control load stays available
+		// for diagnostics; only scheduling uses this asymmetric state.
+		const float load_tau = (_gimbal_control_load > _gimbal_control_load_scheduled)
+			? GIMBAL_CONTROL_LOAD_ATTACK_TAU : GIMBAL_CONTROL_LOAD_RELEASE_TAU;
+		const float alpha_sched = dt / (load_tau + dt);
+		_gimbal_control_load_scheduled += alpha_sched * (_gimbal_control_load - _gimbal_control_load_scheduled);
+		_gimbal_control_load_scheduled = math::constrain(_gimbal_control_load_scheduled, 0.f, 1.f);
+
+		const float scheduling_load = _gimbal_control_load_scheduled;
+
 		// In the dynamically safe region the supervisor is intentionally transparent even if geometric off-axis
 		// is large.  The latter is logged as a risk that requires future body/gimbal unloading logic.
-		if (_gimbal_control_load <= GIMBAL_LOAD_NO_ACTION) {
+		if (scheduling_load <= GIMBAL_LOAD_NO_ACTION) {
 			_gimbal_supervisor_axial_cap = AXIAL_ACCEL_MAX;
 			_gimbal_supervisor_slew_cap_deg_s = GUIDANCE_ATTITUDE_SLEW_HIGH_DEG_S;
 			_gimbal_supervisor_lead_cap_deg = GUIDANCE_ATTITUDE_LEAD_MAX_DEG;
 			return;
 		}
 
-		const float u = math::constrain((_gimbal_control_load - GIMBAL_LOAD_NO_ACTION)
+		const float u = math::constrain((scheduling_load - GIMBAL_LOAD_NO_ACTION)
 			/ fmaxf(1.f - GIMBAL_LOAD_NO_ACTION, 0.01f), 0.f, 1.f);
 		const float us = smoothstep01(u);
 		_gimbal_supervisor_axial_cap = lerp(AXIAL_ACCEL_MAX, GIMBAL_SUPERVISOR_AXIAL_MIN, us);
@@ -3153,15 +4242,118 @@ private:
 			GIMBAL_SUPERVISOR_SLEW_MIN_DEG_S, us);
 
 		// Lead is intentionally tightened more strongly only after dynamic load has clearly left the safe region.
-		if (_gimbal_control_load <= 0.65f) {
-			const float ul = math::constrain((_gimbal_control_load - GIMBAL_LOAD_NO_ACTION) / (0.65f - GIMBAL_LOAD_NO_ACTION), 0.f, 1.f);
+		if (scheduling_load <= 0.65f) {
+			const float ul = math::constrain((scheduling_load - GIMBAL_LOAD_NO_ACTION) / (0.65f - GIMBAL_LOAD_NO_ACTION), 0.f, 1.f);
 			_gimbal_supervisor_lead_cap_deg = lerp(GUIDANCE_ATTITUDE_LEAD_MAX_DEG,
 				GIMBAL_SUPERVISOR_LEAD_HIGH_DEG, smoothstep01(ul));
 		} else {
-			const float ul = math::constrain((_gimbal_control_load - 0.65f) / 0.35f, 0.f, 1.f);
+			const float ul = math::constrain((scheduling_load - 0.65f) / 0.35f, 0.f, 1.f);
 			_gimbal_supervisor_lead_cap_deg = lerp(GIMBAL_SUPERVISOR_LEAD_HIGH_DEG,
 				GIMBAL_SUPERVISOR_LEAD_CRITICAL_DEG, smoothstep01(ul));
 		}
+	}
+
+	// ============================================================
+	// V22.07 mechanical gimbal unloading
+	// ============================================================
+	void reset_gimbal_unload_assist()
+	{
+		_gimbal_unload_assist_body_filtered.zero();
+		_gimbal_unload_assist_ned.zero();
+		_gimbal_unload_last_update_time = 0;
+		_last_gimbal_unload_norm = 0.f;
+		_last_gimbal_unload_offaxis_deg = 0.f;
+		_last_gimbal_unload_miss_deg = 0.f;
+		_gimbal_unload_active = false;
+	}
+
+	Vector3f calculate_gimbal_unload_assist_ned(const Dcmf &R_nb, const Vector3f &los_ned, const uint64_t now)
+	{
+		float dt = LOOP_INTERVAL_US * 1e-6f;
+		if (_gimbal_unload_last_update_time > 0 && now > _gimbal_unload_last_update_time) {
+			dt = math::constrain((float)(now - _gimbal_unload_last_update_time) * 1e-6f, 0.005f, 0.10f);
+		}
+		_gimbal_unload_last_update_time = now;
+
+		Vector3f target_assist_body{0.f, 0.f, 0.f};
+		_gimbal_unload_active = false;
+		_last_gimbal_unload_offaxis_deg = _gimbal_offaxis_deg;
+
+		const float miss_az = LOS_INPUT_HAS_MISS_ANGLE ? _los.los_azimuth : _los_miss_az_est;
+		const float miss_el = LOS_INPUT_HAS_MISS_ANGLE ? _los.los_elevation : _los_miss_el_est;
+		const float miss_mag_rad = sqrtf(miss_az * miss_az + miss_el * miss_el);
+		const float miss_deg = PX4_ISFINITE(miss_mag_rad) ? miss_mag_rad * 180.f / M_PI_F : NAN;
+		_last_gimbal_unload_miss_deg = miss_deg;
+
+		// Only unload during full BPN tracking.  CLEARANCE/TRANSITION retain their existing launch protections.
+		if (_state == GuidanceState::BPN && _launch_sequence_complete && _los.target_valid
+		    && PX4_ISFINITE(_gimbal_offaxis_deg) && _gimbal_offaxis_deg > GIMBAL_UNLOAD_START_DEG
+		    && PX4_ISFINITE(miss_deg) && miss_deg < GIMBAL_UNLOAD_MISS_ZERO_DEG) {
+
+			const Vector3f center_guidance = calculate_los_body(_los.gimbal_roll, _los.gimbal_pitch, 0.f, 0.f);
+			Vector3f center_body = guidance_to_px4_body(center_guidance);
+			const Vector3f zero_body{0.f, 0.f, -1.f};
+
+			const float center_norm = center_body.norm();
+			if (PX4_ISFINITE(center_norm) && center_norm > FLT_EPSILON) {
+				center_body /= center_norm;
+
+				// Tangent direction at the airframe zero-boresight pointing toward the current gimbal center.
+				Vector3f tangent_body = center_body - zero_body * center_body.dot(zero_body);
+				const float tangent_norm = tangent_body.norm();
+
+				if (PX4_ISFINITE(tangent_norm) && tangent_norm > FLT_EPSILON) {
+					tangent_body /= tangent_norm;
+
+					const float u_geom = math::constrain((_gimbal_offaxis_deg - GIMBAL_UNLOAD_START_DEG)
+						/ fmaxf(GIMBAL_UNLOAD_FULL_DEG - GIMBAL_UNLOAD_START_DEG, 0.1f), 0.f, 1.f);
+					const float geom_scale = smoothstep01(u_geom);
+
+					float miss_scale = 1.f;
+					if (miss_deg > GIMBAL_UNLOAD_MISS_FULL_DEG) {
+						const float u_miss = math::constrain((miss_deg - GIMBAL_UNLOAD_MISS_FULL_DEG)
+							/ fmaxf(GIMBAL_UNLOAD_MISS_ZERO_DEG - GIMBAL_UNLOAD_MISS_FULL_DEG, 0.1f), 0.f, 1.f);
+						miss_scale = 1.f - smoothstep01(u_miss);
+					}
+
+					const float offaxis_rad = _gimbal_offaxis_deg * M_PI_F / 180.f;
+					const float mag = fminf(GIMBAL_UNLOAD_GAIN * offaxis_rad, GIMBAL_UNLOAD_MAX)
+						* geom_scale * miss_scale;
+
+					if (PX4_ISFINITE(mag) && mag > 0.f) {
+						target_assist_body = tangent_body * mag;
+						_gimbal_unload_active = mag > 0.05f;
+					}
+				}
+			}
+		}
+
+		// Smooth in the physical Body frame.  This suppresses 50 Hz gimbal quantization and is invariant
+		// to EKF yaw-reference changes.  When unloading is not requested the same LPF smoothly decays to zero.
+		const float alpha = math::constrain(dt / (GIMBAL_UNLOAD_LPF_TAU + dt), 0.f, 1.f);
+		_gimbal_unload_assist_body_filtered += alpha * (target_assist_body - _gimbal_unload_assist_body_filtered);
+
+		Vector3f assist_ned = R_nb * _gimbal_unload_assist_body_filtered;
+
+		// Do not intentionally add/subtract closing acceleration.  The assist is lateral to the actual target LOS.
+		assist_ned -= los_ned * assist_ned.dot(los_ned);
+		float assist_norm = assist_ned.norm();
+		if (!PX4_ISFINITE(assist_norm)) {
+			assist_ned.zero();
+			assist_norm = 0.f;
+		}
+
+		if (assist_norm > GIMBAL_UNLOAD_MAX && assist_norm > FLT_EPSILON) {
+			assist_ned *= GIMBAL_UNLOAD_MAX / assist_norm;
+			assist_norm = GIMBAL_UNLOAD_MAX;
+		}
+
+		_gimbal_unload_assist_ned = assist_ned;
+		_last_gimbal_unload_norm = assist_norm;
+		// Diagnostic active flag follows the actually applied filtered assist, including its smooth decay.
+		_gimbal_unload_active = assist_norm > 0.05f;
+
+		return assist_ned;
 	}
 
 	// ============================================================
@@ -3900,7 +5092,23 @@ private:
 		_los_dot_body_motion.zero();
 		_los_dot_fused_raw_body.zero();
 		_los_dot_inertial_lpf_body.zero();
+		_los_dot_inertial_unguarded_body.zero();
 		_los_dot_inertial_body.zero();
+		_los_rate_guard_state_body.zero();
+		_los_rate_guard_initialized = false;
+		_los_rate_guard_active = false;
+		_los_rate_guard_accel_limit = LOS_RATE_GUARD_ACCEL_CLEAN;
+		_los_rate_guard_condition = 0.f;
+		_los_rate_guard_confidence = 1.f;
+		_los_rate_guard_stress = 0.f;
+		_pn_gain_effective = PN_N;
+		_bpn_accel_cap_effective = BPN_ACCEL_MAX;
+		_bpn_vc_gain_used = 0.f;
+		_bpn_vc_gain_cap_target = BPN_VC_GAIN_CRUISE;
+		_bpn_vc_gain_cap_scheduled = BPN_VC_GAIN_CRUISE;
+		_bpn_vc_gain_cap_last_update_time = 0;
+		_los_rate_guard_raw_step = 0.f;
+		_los_rate_guard_used_step = 0.f;
 		_los_rate_filter_initialized = false;
 		reset_los_rate_notch();
 		_los_control_body = Vector3f{0.f, 0.f, -1.f};
@@ -3965,7 +5173,23 @@ private:
 		_los_dot_body_motion.zero();
 		_los_dot_fused_raw_body.zero();
 		_los_dot_inertial_lpf_body.zero();
+		_los_dot_inertial_unguarded_body.zero();
 		_los_dot_inertial_body.zero();
+		_los_rate_guard_state_body.zero();
+		_los_rate_guard_initialized = false;
+		_los_rate_guard_active = false;
+		_los_rate_guard_accel_limit = LOS_RATE_GUARD_ACCEL_CLEAN;
+		_los_rate_guard_condition = 0.f;
+		_los_rate_guard_confidence = 1.f;
+		_los_rate_guard_stress = 0.f;
+		_pn_gain_effective = PN_N;
+		_bpn_accel_cap_effective = BPN_ACCEL_MAX;
+		_bpn_vc_gain_used = 0.f;
+		_bpn_vc_gain_cap_target = BPN_VC_GAIN_CRUISE;
+		_bpn_vc_gain_cap_scheduled = BPN_VC_GAIN_CRUISE;
+		_bpn_vc_gain_cap_last_update_time = 0;
+		_los_rate_guard_raw_step = 0.f;
+		_los_rate_guard_used_step = 0.f;
 		_los_rate_filter_initialized = false;
 		reset_los_rate_notch();
 		_los_control_body = Vector3f{0.f, 0.f, -1.f};
@@ -4107,6 +5331,125 @@ private:
 		return v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.f - c));
 	}
 
+	Vector3f apply_los_rate_accel_guard(const Vector3f &raw_rate_body, const Vector3f &los_body,
+					 const Vector3f &omega_avg, const float dt)
+	{
+		_los_rate_guard_active = false;
+		_los_rate_guard_raw_step = 0.f;
+		_los_rate_guard_used_step = 0.f;
+
+		if (!PX4_ISFINITE(dt) || dt <= 0.f || !PX4_ISFINITE(raw_rate_body(0))
+		    || !PX4_ISFINITE(raw_rate_body(1)) || !PX4_ISFINITE(raw_rate_body(2))) {
+			return raw_rate_body;
+		}
+
+		// Cancellation condition is deliberately only a sensitivity metric, not a validity test.
+		// A stabilized gimbal naturally produces large opposing GIM/BODY terms; the larger the ratio,
+		// the more a small calibration/timing/quantization error can contaminate the small residual.
+		const float numerator = _los_dot_gimbal_body.norm() + _los_dot_body_motion.norm();
+		const float denominator = LOS_RATE_GUARD_DENOM_FLOOR + _los_dot_fused_raw_body.norm();
+		_los_rate_guard_condition = (PX4_ISFINITE(numerator) && PX4_ISFINITE(denominator) && denominator > 0.f)
+			? numerator / denominator : 0.f;
+		const float cu = math::constrain(
+			(_los_rate_guard_condition - LOS_RATE_GUARD_CONDITION_LOW)
+			/ fmaxf(LOS_RATE_GUARD_CONDITION_HIGH - LOS_RATE_GUARD_CONDITION_LOW, 0.1f), 0.f, 1.f);
+		_los_rate_guard_confidence = 1.f - smoothstep01(cu);
+
+		const float miss_mag_deg = sqrtf(_los_miss_az_est * _los_miss_az_est + _los_miss_el_est * _los_miss_el_est)
+			* 180.f / M_PI_F;
+		float miss_relax = 0.f;
+		if (PX4_ISFINITE(miss_mag_deg) && miss_mag_deg > LOS_RATE_GUARD_MISS_BOOST_START_DEG) {
+			const float mu = math::constrain(
+				(miss_mag_deg - LOS_RATE_GUARD_MISS_BOOST_START_DEG)
+				/ fmaxf(LOS_RATE_GUARD_MISS_BOOST_FULL_DEG - LOS_RATE_GUARD_MISS_BOOST_START_DEG, 0.1f),
+				0.f, 1.f);
+			miss_relax = smoothstep01(mu);
+		}
+
+		// Large image miss is direct evidence that target capture needs authority now.  It therefore
+		// raises the effective confidence used by all V22.08 gates (rate, jerk, slew and lead), rather
+		// than only loosening one limiter and leaving the downstream path artificially conservative.
+		_los_rate_guard_confidence = fmaxf(_los_rate_guard_confidence, miss_relax);
+
+		terminal_response_urgency(hrt_absolute_time());
+		const float terminal_guard_u = (TERMINAL_STRESS_RELAX_MAX > FLT_EPSILON)
+			? math::constrain(_terminal_guard_relax / TERMINAL_STRESS_RELAX_MAX, 0.f, 1.f) : 0.f;
+		// V22.08U: real image miss OR high-LOS-rate collision risk may partially relax anti-hunting.
+		// Off-axis alone still cannot weaken the LOS guard.
+		_los_rate_guard_confidence = fmaxf(_los_rate_guard_confidence, 0.20f * terminal_guard_u);
+
+		float accel_limit = lerp(LOS_RATE_GUARD_ACCEL_STRESS, LOS_RATE_GUARD_ACCEL_CLEAN,
+			_los_rate_guard_confidence);
+
+		// A genuinely large LOS-rate is allowed to turn faster than a near-zero rate; this prevents the
+		// anti-hunting guard from becoming a hard terminal maneuver limit.
+		accel_limit += fminf(LOS_RATE_GUARD_RATE_GAIN * raw_rate_body.norm(), LOS_RATE_GUARD_RATE_GAIN_CAP);
+		accel_limit += LOS_RATE_GUARD_MISS_BOOST_MAX * miss_relax;
+		accel_limit += TERMINAL_GUARD_ACCEL_BOOST_MAX * terminal_guard_u;
+		_los_rate_guard_accel_limit = accel_limit;
+
+		if (!_los_rate_guard_initialized) {
+			_los_rate_guard_state_body = raw_rate_body;
+			_los_rate_guard_state_body -= los_body * _los_rate_guard_state_body.dot(los_body);
+			_los_rate_guard_initialized = true;
+			_los_rate_guard_stress = 0.f;
+			_pn_gain_effective = PN_N;
+			_bpn_accel_cap_effective = BPN_ACCEL_MAX;
+			return _los_rate_guard_state_body;
+		}
+
+		// Transport the previous guarded inertial-rate vector into the current Body frame before comparing.
+		// Without this step, normal airframe rotation would look like a false LOS angular acceleration.
+		Vector3f prev_now = rotate_vector_rodrigues(_los_rate_guard_state_body, -omega_avg * dt);
+		prev_now -= los_body * prev_now.dot(los_body);
+
+		Vector3f delta = raw_rate_body - prev_now;
+		delta -= los_body * delta.dot(los_body);
+		const float delta_norm = delta.norm();
+		_los_rate_guard_raw_step = PX4_ISFINITE(delta_norm) ? delta_norm : 0.f;
+		const float max_delta = fmaxf(accel_limit * dt, 0.f);
+		if (PX4_ISFINITE(delta_norm) && delta_norm > max_delta && delta_norm > FLT_EPSILON) {
+			delta *= max_delta / delta_norm;
+			_los_rate_guard_active = true;
+		}
+		_los_rate_guard_used_step = delta.norm();
+		_los_rate_guard_state_body = prev_now + delta;
+		_los_rate_guard_state_body -= los_body * _los_rate_guard_state_body.dot(los_body);
+
+		// V22.08 anti-hunting stress is driven by an actually clipped rate step, not merely by a large
+		// GIM/BODY cancellation ratio.  Large image miss relaxes the stress because reacquisition authority
+		// is more important than comfort when the target is genuinely leaving the image center.
+		const float target_stress = _los_rate_guard_active
+			? (1.f - miss_relax) * (1.f - TERMINAL_STRESS_RELAX_MAX * terminal_guard_u) : 0.f;
+		const float stress_tau = (target_stress > _los_rate_guard_stress)
+			? LOS_RATE_GUARD_STRESS_ATTACK_TAU : LOS_RATE_GUARD_STRESS_RELEASE_TAU;
+		const float stress_alpha = math::constrain(dt / (stress_tau + dt), 0.f, 1.f);
+		_los_rate_guard_stress += stress_alpha * (target_stress - _los_rate_guard_stress);
+		_los_rate_guard_stress = math::constrain(_los_rate_guard_stress, 0.f, 1.f);
+		const float scheduling_stress = _los_rate_guard_stress * (1.f - TERMINAL_STRESS_RELAX_MAX * terminal_guard_u);
+		const float pn_guarded = lerp(PN_N, LOS_RATE_GUARD_PN_N_MIN, scheduling_stress);
+
+		// V23.08: release additional terminal PN/lateral authority only when the airframe is still executing
+		// the commanded attitude reasonably well.  This gives the good-tracking near-miss cases more normal
+		// acceleration without making a slew-saturated flight chase an even faster q_raw trajectory.
+		float att_exec_err_deg = attitude_error_angle_deg();
+		if (!PX4_ISFINITE(att_exec_err_deg)) { att_exec_err_deg = TERMINAL_EXEC_ATT_ERR_FULL_DEG; }
+		const float exec_u = 1.f - smoothstep01(math::constrain(
+			(att_exec_err_deg - TERMINAL_EXEC_ATT_ERR_START_DEG)
+			/ fmaxf(TERMINAL_EXEC_ATT_ERR_FULL_DEG - TERMINAL_EXEC_ATT_ERR_START_DEG, 0.1f), 0.f, 1.f));
+		const float terminal_gain_u = terminal_authority_gain_u();
+		const float terminal_authority_u = terminal_gain_u
+			* (TERMINAL_EXEC_EXTRA_MIN_SCALE + (1.f - TERMINAL_EXEC_EXTRA_MIN_SCALE) * exec_u);
+
+		_pn_gain_effective = lerp(pn_guarded, TERMINAL_PN_N_MAX, terminal_authority_u);
+
+		const float bpn_cap_clean = lerp(BPN_ACCEL_MAX, TERMINAL_BPN_ACCEL_MAX, terminal_authority_u);
+		const float bpn_cap_stressed = lerp(LOS_RATE_GUARD_BPN_ACCEL_MIN,
+			TERMINAL_GUARD_BPN_ACCEL_MIN, terminal_authority_u);
+		_bpn_accel_cap_effective = lerp(bpn_cap_clean, bpn_cap_stressed, scheduling_stress);
+		return _los_rate_guard_state_body;
+	}
+
 	void update_inertial_los_rate(const uint64_t now)
 	{
 		_inertial_los_rate_valid = false;
@@ -4213,7 +5556,11 @@ private:
 			_diag_omega_aligned = omega_now_valid ? omega_now : Vector3f{0.f, 0.f, 0.f};
 			_los_dot_fused_raw_body.zero();
 			_los_dot_inertial_lpf_body.zero();
+			_los_dot_inertial_unguarded_body.zero();
 			_los_dot_inertial_body.zero();
+			_los_rate_guard_state_body.zero();
+			_los_rate_guard_initialized = false;
+			_los_rate_guard_active = false;
 			_los_rate_filter_initialized = true;
 			reset_los_rate_notch();
 
@@ -4252,7 +5599,11 @@ private:
 			_diag_omega_aligned = omega_now_valid ? omega_now : Vector3f{0.f, 0.f, 0.f};
 			_los_dot_fused_raw_body.zero();
 			_los_dot_inertial_lpf_body.zero();
+			_los_dot_inertial_unguarded_body.zero();
 			_los_dot_inertial_body.zero();
+			_los_rate_guard_state_body.zero();
+			_los_rate_guard_initialized = false;
+			_los_rate_guard_active = false;
 			_los_rate_filter_initialized = true;
 			reset_los_rate_notch();
 			return;
@@ -4309,7 +5660,11 @@ private:
 		const float los_rate_alpha = math::constrain(dt / (INERTIAL_LOS_RATE_LPF_TAU + dt), 0.f, 1.f);
 		if (!_los_rate_filter_initialized) {
 			_los_dot_inertial_lpf_body.zero();
+			_los_dot_inertial_unguarded_body.zero();
 			_los_dot_inertial_body.zero();
+			_los_rate_guard_state_body.zero();
+			_los_rate_guard_initialized = false;
+			_los_rate_guard_active = false;
 			_los_rate_filter_initialized = true;
 			reset_los_rate_notch();
 		}
@@ -4318,7 +5673,13 @@ private:
 
 		// V22.02: 4Hz narrow-band notch after the low-latency LPF.
 		// The filtered vector is projected back to the LOS tangent plane after the biquad.
-		_los_dot_inertial_body = apply_los_rate_notch(_los_dot_inertial_lpf_body);
+		_los_dot_inertial_unguarded_body = apply_los_rate_notch(_los_dot_inertial_lpf_body);
+		_los_dot_inertial_unguarded_body -= los_body * _los_dot_inertial_unguarded_body.dot(los_body);
+
+		// V22.08: only the guarded formal rate feeds prediction/BPN.  The unguarded post-notch formal
+		// rate remains logged separately for A/B verification.
+		_los_dot_inertial_body = apply_los_rate_accel_guard(
+			_los_dot_inertial_unguarded_body, los_body, omega_avg, dt);
 		_los_dot_inertial_body -= los_body * _los_dot_inertial_body.dot(los_body);
 
 		_inertial_los_rate_valid =
@@ -4582,28 +5943,72 @@ private:
 			lead_us += (float)LOS_CONTROL_LEAD_ATT_BOOST_MAX_US * smoothstep01(u);
 		}
 
+		// V23.08: the capture-age propagation still reconstructs LOS to the present.  The extra lead below
+		// compensates only the measured downstream attitude/rate/airframe response.  Keep the proven
+		// 35~80ms adaptive lead outside terminal geometry, but schedule to 120ms once terminal gain urgency
+		// is established.  This avoids applying a blind 120ms lead to far-field/noisy LOS.
+		const float terminal_lead_u = smoothstep01(math::constrain(_terminal_gain_urgency, 0.f, 1.f));
+		const float terminal_lead_floor = lerp((float)LOS_CONTROL_EXTRA_LEAD_MAX_US,
+			(float)LOS_CONTROL_EXTRA_LEAD_TERMINAL_US, terminal_lead_u);
+		lead_us = fmaxf(lead_us, terminal_lead_floor);
+
+		// V23.09: vertical overshoot risk is available from the previous 50Hz cycle.  When the
+		// velocity flight path is already catching the target elevation too quickly, bring the
+		// downstream lead toward 120ms earlier instead of waiting for full terminal urgency.
+		if (VERTICAL_CORRIDOR_ENABLED) {
+			const float vertical_lead_floor = lerp(VERTICAL_CORRIDOR_LEAD_BASE_MS * 1000.f,
+				(float)LOS_CONTROL_EXTRA_LEAD_TERMINAL_US, smoothstep01(_vertical_corridor_urgency));
+			lead_us = fmaxf(lead_us, vertical_lead_floor);
+		}
+
+		if (_los_rate_guard_stress > 0.f) {
+			const float normal_stress_cap = lerp((float)LOS_CONTROL_EXTRA_LEAD_MAX_US,
+				(float)LOS_RATE_GUARD_LEAD_CAP_US, _los_rate_guard_stress);
+			// In terminal geometry the LOS-rate guard must not force the lead back to 35~45ms, otherwise
+			// the measured 100~120ms downstream response remains uncompensated.  Relax only the lead cap;
+			// LOS-rate acceleration guard, PN authority matching and jerk shaping remain active.
+			const float stress_cap = lerp(normal_stress_cap,
+				(float)LOS_CONTROL_EXTRA_LEAD_TERMINAL_US, terminal_lead_u);
+			lead_us = fminf(lead_us, stress_cap);
+		}
+
 		return (uint64_t)math::constrain(lead_us,
 			(float)LOS_CONTROL_EXTRA_LEAD_MIN_US,
-			(float)LOS_CONTROL_EXTRA_LEAD_MAX_US);
+			(float)LOS_CONTROL_EXTRA_LEAD_TERMINAL_US);
 	}
 
 	float calculate_adaptive_attitude_slew_deg_s(const float los_rate_mag) const
 	{
 		const float r = PX4_ISFINITE(los_rate_mag) ? fmaxf(los_rate_mag, 0.f) : 0.f;
+		float slew = GUIDANCE_ATTITUDE_SLEW_DEG_S;
 		if (r <= GUIDANCE_SLEW_LOS_RATE_P1) {
-			return GUIDANCE_ATTITUDE_SLEW_DEG_S;
-		}
-		if (r <= GUIDANCE_SLEW_LOS_RATE_P2) {
+			slew = GUIDANCE_ATTITUDE_SLEW_DEG_S;
+		} else if (r <= GUIDANCE_SLEW_LOS_RATE_P2) {
 			const float u = (r - GUIDANCE_SLEW_LOS_RATE_P1)
 				/ fmaxf(GUIDANCE_SLEW_LOS_RATE_P2 - GUIDANCE_SLEW_LOS_RATE_P1, 0.001f);
-			return lerp(GUIDANCE_ATTITUDE_SLEW_DEG_S, GUIDANCE_ATTITUDE_SLEW_MID_DEG_S, smoothstep01(u));
-		}
-		if (r <= GUIDANCE_SLEW_LOS_RATE_P3) {
+			slew = lerp(GUIDANCE_ATTITUDE_SLEW_DEG_S, GUIDANCE_ATTITUDE_SLEW_MID_DEG_S, smoothstep01(u));
+		} else if (r <= GUIDANCE_SLEW_LOS_RATE_P3) {
 			const float u = (r - GUIDANCE_SLEW_LOS_RATE_P2)
 				/ fmaxf(GUIDANCE_SLEW_LOS_RATE_P3 - GUIDANCE_SLEW_LOS_RATE_P2, 0.001f);
-			return lerp(GUIDANCE_ATTITUDE_SLEW_MID_DEG_S, GUIDANCE_ATTITUDE_SLEW_HIGH_DEG_S, smoothstep01(u));
+			slew = lerp(GUIDANCE_ATTITUDE_SLEW_MID_DEG_S, GUIDANCE_ATTITUDE_SLEW_HIGH_DEG_S, smoothstep01(u));
+		} else {
+			slew = GUIDANCE_ATTITUDE_SLEW_HIGH_DEG_S;
 		}
-		return GUIDANCE_ATTITUDE_SLEW_HIGH_DEG_S;
+
+		// V22.08: a large rate that is currently being de-chattered must not automatically unlock the
+		// full 135deg/s command path.  115deg/s still exceeds the nominal 110 and avoids excessive lag.
+		if (_los_rate_guard_stress > 0.f) {
+			const float effective_stress = _los_rate_guard_stress
+				* (1.f - TERMINAL_STRESS_RELAX_MAX * _terminal_miss_urgency);
+			const float stress_cap = lerp(GUIDANCE_ATTITUDE_SLEW_HIGH_DEG_S,
+				LOS_RATE_GUARD_SLEW_CAP_DEG_S, effective_stress);
+			slew = fminf(slew, stress_cap);
+		}
+		if (_terminal_response_urgency > 0.f) {
+			slew = fmaxf(slew, _terminal_slew_floor_deg_s);
+			slew = fminf(slew, TERMINAL_SLEW_ABS_MAX_DEG_S);
+		}
+		return slew;
 	}
 
 	// V21.10: 构造“当前时刻”的LOS与惯性LOS方向导数。
@@ -4719,7 +6124,7 @@ private:
 		// V21.12 diagnostic-only shadow prediction and A/B disagreement metrics.
 		calculate_shadow_los_prediction(now);
 		_shadow_formal_rate_angle_deg = (_shadow_los_rate_valid && _inertial_los_rate_valid)
-			? vector_angle_deg(_los_dot_inertial_body, _shadow_los_dot_filt_body) : 0.f;
+			? vector_angle_deg(_los_dot_inertial_unguarded_body, _shadow_los_dot_filt_body) : 0.f;
 		_shadow_formal_pred_angle_deg = (_shadow_prediction_valid && _los_prediction_valid)
 			? vector_angle_deg(_los_control_body, _shadow_los_pred_body) : 0.f;
 		return true;
@@ -4792,6 +6197,13 @@ private:
 		_last_bpn_jerk_update_time = 0;
 		_last_bpn_jerk_limit = BPN_JERK_LOW;
 		_last_bpn_jerk_dir_error_deg = 0.f;
+		_bpn_authority_scale = 1.f;
+		_bpn_authority_att_gap_deg = 0.f;
+		_bpn_authority_active = false;
+		_bpn_authority_last_update_time = 0;
+		_bpn_vc_gain_cap_target = BPN_VC_GAIN_CRUISE;
+		_bpn_vc_gain_cap_scheduled = BPN_VC_GAIN_CRUISE;
+		_bpn_vc_gain_cap_last_update_time = 0;
 	}
 
 	float calculate_adaptive_bpn_jerk_limit(const Vector3f &raw_bpn_ned) const
@@ -4817,12 +6229,19 @@ private:
 			jerk = BPN_JERK_HIGH;
 		}
 
-		// Severe raw-vs-shaped direction mismatch means the limiter itself is becoming the dominant phase lag.
-		// Boost only when both vectors have meaningful magnitude; otherwise the direction angle is numerically meaningless.
+		const bool los_guard_stressed = _los_rate_guard_stress > 0.05f;
+		if (los_guard_stressed) {
+			const float stress_cap = lerp(BPN_JERK_HIGH, LOS_RATE_GUARD_BPN_JERK_CAP,
+				_los_rate_guard_stress);
+			jerk = fminf(jerk, stress_cap);
+		}
+
+		// Severe raw-vs-shaped direction mismatch normally boosts catch-up, but never while the LOS-rate
+		// itself is being guarded: boosting there would recreate the high-frequency loop V22.08 is suppressing.
 		const float raw_norm = raw_bpn_ned.norm();
 		const float shaped_norm = _bpn_accel_ned_jerk_limited.norm();
 
-		if (PX4_ISFINITE(raw_norm) && PX4_ISFINITE(shaped_norm)
+		if (!los_guard_stressed && PX4_ISFINITE(raw_norm) && PX4_ISFINITE(shaped_norm)
 		    && raw_norm > 0.25f && shaped_norm > 0.25f) {
 			const float c = math::constrain(
 					raw_bpn_ned.dot(_bpn_accel_ned_jerk_limited) / (raw_norm * shaped_norm),
@@ -4839,7 +6258,7 @@ private:
 			}
 		}
 
-		return math::constrain(jerk, BPN_JERK_LOW, BPN_JERK_ABS_MAX);
+		return math::constrain(jerk, BPN_JERK_ABS_MIN, BPN_JERK_ABS_MAX);
 	}
 
 	Vector3f limit_bpn_accel_jerk_ned(const Vector3f &raw_bpn_ned, const uint64_t now)
@@ -4897,8 +6316,10 @@ private:
 
 		const float accel_norm = accel_body.norm();
 
-		if (PX4_ISFINITE(accel_norm) && accel_norm > BPN_ACCEL_MAX) {
-			accel_body *= BPN_ACCEL_MAX / accel_norm;
+		// V23.07: absolute raw-PN ceiling. Normal/far-field is still limited to 16 by
+		// _bpn_accel_cap_effective; terminal urgency may release the effective cap toward 22.
+		if (PX4_ISFINITE(accel_norm) && accel_norm > TERMINAL_BPN_ACCEL_MAX) {
+			accel_body *= TERMINAL_BPN_ACCEL_MAX / accel_norm;
 		}
 
 		return accel_body;
@@ -4963,20 +6384,41 @@ private:
 		return GUIDANCE_SPEED_MIN;
 	}
 
-	float calculate_axial_speed_scale(const float speed, const float target_speed) const
+	float update_smoothed_speed_target(const float raw_target, const uint64_t now)
 	{
-		if (!PX4_ISFINITE(speed)) { return 1.f; }
+		if (!PX4_ISFINITE(raw_target)) { return _last_speed_target; }
+		float dt = LOOP_INTERVAL_US * 1e-6f;
+		if (_speed_target_last_update_time > 0 && now > _speed_target_last_update_time) {
+			dt = math::constrain((float)(now - _speed_target_last_update_time) * 1e-6f, 0.001f, 0.10f);
+		}
+		_speed_target_last_update_time = now;
+		const float delta = raw_target - _last_speed_target;
+		const float max_up = SPEED_TARGET_RISE_RATE_MPS2 * dt;
+		const float max_down = SPEED_TARGET_FALL_RATE_MPS2 * dt;
+		_last_speed_target += math::constrain(delta, -max_down, max_up);
+		return _last_speed_target;
+	}
 
-		const float taper_start = fmaxf(target_speed - SPEED_ACCEL_TAPER_BAND, 0.f);
+	float calculate_axial_speed_accel_cmd(const float speed, const float target_speed, const uint64_t now)
+	{
+		if (!PX4_ISFINITE(speed) || !PX4_ISFINITE(target_speed)) { return AXIAL_ACCEL_MAX; }
+		const float error = target_speed - speed;
+		const float ff = AXIAL_DRAG_FF_K_CMD * speed * speed;
+		const float kp = error >= 0.f ? AXIAL_SPEED_KP_UP : AXIAL_SPEED_KP_DOWN;
+		const float raw_cmd = math::constrain(ff + kp * error, 0.f, AXIAL_ACCEL_MAX);
 
-		if (speed <= taper_start) { return 1.f; }
-		if (speed >= target_speed) { return 0.f; }
-
-		return math::constrain(
-			       (target_speed - speed) / fmaxf(target_speed - taper_start, 0.1f),
-			       0.f,
-			       1.f
-		       );
+		float dt = LOOP_INTERVAL_US * 1e-6f;
+		if (_axial_speed_cmd_last_update_time > 0 && now > _axial_speed_cmd_last_update_time) {
+			dt = math::constrain((float)(now - _axial_speed_cmd_last_update_time) * 1e-6f, 0.001f, 0.10f);
+		}
+		_axial_speed_cmd_last_update_time = now;
+		if (!PX4_ISFINITE(_axial_speed_cmd_filtered) || _axial_speed_cmd_filtered < 0.f) {
+			_axial_speed_cmd_filtered = raw_cmd;
+		} else {
+			const float alpha = math::constrain(dt / (AXIAL_CMD_FILTER_TAU + dt), 0.f, 1.f);
+			_axial_speed_cmd_filtered += alpha * (raw_cmd - _axial_speed_cmd_filtered);
+		}
+		return math::constrain(_axial_speed_cmd_filtered, 0.f, AXIAL_ACCEL_MAX);
 	}
 
 	Vector3f calculate_speed_brake_accel_ned(const float target_speed, float &brake_mag) const
@@ -5008,7 +6450,7 @@ private:
 
 		float hard_brake = 0.f;
 
-		// V21.8：26m/s开始渐进硬制动；达到/超过28m/s名义硬上限时直接打满硬制动。
+		// V22.08S-speed35：36m/s开始渐进硬制动；达到/超过38m/s名义硬上限时使用3m/s^2最大硬制动。
 		if (speed >= GUIDANCE_SPEED_HARD_LIMIT) {
 			hard_brake = HARD_SPEED_BRAKE_ACCEL_MAX;
 
@@ -5041,12 +6483,112 @@ private:
 		return brake;
 	}
 
+	bool target_range_fresh(const uint64_t now) const
+	{
+		return _target_range_initialized
+		       && _target_range.range_valid
+		       && _last_target_range_rx_time > 0
+		       && now >= _last_target_range_rx_time
+		       && (now - _last_target_range_rx_time) <= TARGET_RANGE_TIMEOUT_US
+		       && PX4_ISFINITE(_target_range_filtered_m)
+		       && _target_range_filtered_m > 0.2f;
+	}
+
+	void update_target_range_state(const uint64_t now)
+	{
+		if (!_target_range.range_valid || !PX4_ISFINITE(_target_range.range_m)
+		    || _target_range.range_m < 0.2f || _target_range.range_m > 500.f) {
+			return;
+		}
+
+		float dt = LOOP_INTERVAL_US * 1e-6f;
+		if (_last_target_range_filter_time > 0 && now > _last_target_range_filter_time) {
+			dt = math::constrain((float)(now - _last_target_range_filter_time) * 1e-6f, 0.005f, 0.10f);
+		}
+		_last_target_range_filter_time = now;
+		_last_target_range_rx_time = now;
+
+		if (!_target_range_initialized) {
+			_target_range_filtered_m = _target_range.range_m;
+			_target_closing_filtered_mps = (_target_range.closing_speed_valid && PX4_ISFINITE(_target_range.closing_speed_m_s))
+				? _target_range.closing_speed_m_s : 0.f;
+			_target_range_initialized = true;
+			return;
+		}
+
+		const float prev_range = _target_range_filtered_m;
+		const float alpha_r = math::constrain(dt / (PROX_RANGE_LPF_TAU + dt), 0.f, 1.f);
+		_target_range_filtered_m += alpha_r * (_target_range.range_m - _target_range_filtered_m);
+
+		float closing_raw = -(_target_range_filtered_m - prev_range) / fmaxf(dt, 0.005f);
+		if (_target_range.closing_speed_valid && PX4_ISFINITE(_target_range.closing_speed_m_s)) {
+			closing_raw = _target_range.closing_speed_m_s;
+		}
+		closing_raw = math::constrain(closing_raw, -25.f, 25.f);
+		const float alpha_v = math::constrain(dt / (PROX_RANGE_RATE_LPF_TAU + dt), 0.f, 1.f);
+		_target_closing_filtered_mps += alpha_v * (closing_raw - _target_closing_filtered_mps);
+	}
+
+	void apply_proximity_follow_guard(Vector3f &accel_sp_ned, const Vector3f &los_ned, const uint64_t now)
+	{
+		_proximity_guard_active = false;
+		_proximity_vc_des_mps = 0.f;
+
+		// V23.00: single master switch only. No extra speed/range-loss interlock is added here.
+		if (!PROX_valid) {
+			_proximity_axial_cmd_mps2 = 0.f;
+			return;
+		}
+
+		if (!target_range_fresh(now)) {
+			_proximity_axial_cmd_mps2 = 0.f;
+			return;
+		}
+
+		const float range_m = _target_range_filtered_m;
+		const float vc = fmaxf(_target_closing_filtered_mps, 0.f);
+		const float dr = fmaxf(range_m - PROX_HOLD_RANGE_M, 0.f);
+		const float vc_des = fminf(PROX_CLOSURE_CAP_MPS, sqrtf(2.f * PROX_REL_DECEL_DES_MPS2 * dr));
+		_proximity_vc_des_mps = vc_des;
+
+		// Outside the braking envelope the high-speed speed controller remains fully in charge.
+		if (vc_des >= PROX_CLOSURE_CAP_MPS - 0.05f && range_m > PROX_HARD_FLOOR_M) {
+			_proximity_axial_cmd_mps2 = 0.f;
+			return;
+		}
+
+		_proximity_guard_active = true;
+		// V23.04: closure regulation must not command zero thrust at Vc=0. The airframe needs
+		// substantial forward acceleration merely to cancel drag while matching the ~28m/s target.
+		const float prox_follow_ff = AXIAL_DRAG_FF_K_CMD * TAILCHASE_TARGET_SPEED_MPS * TAILCHASE_TARGET_SPEED_MPS;
+		float target_axial = math::constrain(prox_follow_ff + PROX_CLOSURE_KP * (vc_des - vc),
+			-PROX_BRAKE_ACCEL_MAX, PROX_APPROACH_ACCEL_MAX);
+		if (range_m <= PROX_HARD_FLOOR_M) {
+			target_axial = -PROX_BRAKE_ACCEL_MAX;
+		}
+
+		const float dt = LOOP_INTERVAL_US * 1e-6f;
+		const float tau = (target_axial < _proximity_axial_cmd_mps2) ? PROX_BRAKE_ATTACK_TAU : PROX_BRAKE_RELEASE_TAU;
+		const float alpha = math::constrain(dt / (tau + dt), 0.f, 1.f);
+		_proximity_axial_cmd_mps2 += alpha * (target_axial - _proximity_axial_cmd_mps2);
+		if (range_m <= PROX_HARD_FLOOR_M) {
+			_proximity_axial_cmd_mps2 = -PROX_BRAKE_ACCEL_MAX;
+		}
+
+		// Remove any positive LOS acceleration from the normal 44m/s speed loop, preserve lateral BPN,
+		// then let the range/closure controller own only the LOS-axis acceleration.
+		const float existing_axial = accel_sp_ned.dot(los_ned);
+		if (existing_axial > 0.f) {
+			accel_sp_ned -= los_ned * existing_axial;
+		}
+		accel_sp_ned += los_ned * _proximity_axial_cmd_mps2;
+	}
+
 	// ============================================================
 	// 相对闭合速度 Vc
 	//
-	// V22.01 fixed-wing tracking: unknown target velocity is not guessed.
-	// TARGET_VELOCITY_COMPENSATION_ENABLED=false, therefore Vt=[0,0,0] and Vc_est=Va·LOS.
-	// 正：接近目标；负：目标沿LOS方向远离得更快。
+	// V22.08U3 fixed-wing tail chase: use an explicit 28m/s target-track prior.
+	// Vc_est = (Va - Vt_est) dot LOS. 正：接近目标；负：目标沿LOS方向远离得更快。
 	// ============================================================
 
 	void update_closing_speed(const uint64_t now)
@@ -5085,12 +6627,43 @@ private:
 			return;
 		}
 
-		// V22.01 fixed-wing UNKNOWN target velocity mode:
-		// L points aircraft -> target; Vt is intentionally not guessed, therefore Vc_est = Va dot L.
+		// L points aircraft -> target.  For this mission the target is a ~28m/s level fixed-wing.
+		// Without target INS/data-link velocity we use a tail-chase track prior:
+		//   low own speed  -> target horizontal track ~= horizontal LOS direction;
+		//   settled pursuit -> target horizontal track ~= own horizontal track direction.
+		// This removes the large stationary-target Vc bias while avoiding a hard heading switch.
 		_vc_aircraft_only = velocity_ned.dot(los_ned);
 
 		Vector3f target_velocity_ned{0.f, 0.f, 0.f};
-		if (!SIMULATION_MODE && TARGET_VELOCITY_COMPENSATION_ENABLED) {
+		if (TARGET_VELOCITY_COMPENSATION_ENABLED) {
+			Vector3f los_xy{los_ned(0), los_ned(1), 0.f};
+			Vector3f vel_xy{velocity_ned(0), velocity_ned(1), 0.f};
+			const float los_xy_norm = los_xy.norm();
+			const float vel_xy_norm = vel_xy.norm();
+
+			Vector3f dir_los{1.f, 0.f, 0.f};
+			if (PX4_ISFINITE(los_xy_norm) && los_xy_norm > 1e-3f) {
+				dir_los = los_xy / los_xy_norm;
+			}
+
+			Vector3f dir_track = dir_los;
+			if (PX4_ISFINITE(vel_xy_norm) && vel_xy_norm > 1e-3f) {
+				dir_track = vel_xy / vel_xy_norm;
+			}
+
+			const float blend = smoothstep01(math::constrain(
+				(vel_xy_norm - TAILCHASE_DIR_BLEND_SPEED_START)
+				/ fmaxf(TAILCHASE_DIR_BLEND_SPEED_FULL - TAILCHASE_DIR_BLEND_SPEED_START, 0.1f),
+				0.f, 1.f));
+			Vector3f target_dir = dir_los * (1.f - blend) + dir_track * blend;
+			const float target_dir_norm = target_dir.norm();
+			if (PX4_ISFINITE(target_dir_norm) && target_dir_norm > 1e-3f) {
+				target_dir /= target_dir_norm;
+			} else {
+				target_dir = dir_los;
+			}
+
+			target_velocity_ned = target_dir * TAILCHASE_TARGET_SPEED_MPS;
 			target_velocity_ned(2) = -TARGET_CLIMB_SPEED_MPS;
 		}
 
@@ -5635,16 +7208,25 @@ private:
 		observer_msg.timestamp = now;
 		observer_msg.sample_time = _last_los_sample_time;
 		observer_msg.seq = seq;
-		observer_msg.version = 1;
+		observer_msg.version = 3; // V22.08 logs unguarded formal vs guarded control rate + anti-hunting stress
 		observer_msg.sample_age_ms = (float)_last_los_sample_age_us * 1e-3f;
 		observer_msg.shadow_dt_ms = _shadow_dt_s * 1000.f;
 		observer_msg.shadow_residual_angle_deg = _shadow_residual_angle_deg;
 		observer_msg.shadow_filter_alpha = _shadow_filter_alpha;
 
-		const float formal_rate_mag = _los_dot_inertial_body.norm();
+		const float formal_rate_mag = _los_dot_inertial_unguarded_body.norm();
+		const float guarded_rate_mag = _los_dot_inertial_body.norm();
 		const float shadow_raw_mag = _shadow_los_dot_raw_body.norm();
 		const float shadow_filt_mag = _shadow_los_dot_filt_body.norm();
 		observer_msg.formal_rate_mag = PX4_ISFINITE(formal_rate_mag) ? formal_rate_mag : 0.f;
+		observer_msg.control_rate_guarded_mag = PX4_ISFINITE(guarded_rate_mag) ? guarded_rate_mag : 0.f;
+		observer_msg.los_rate_guard_accel_limit = _los_rate_guard_accel_limit;
+		observer_msg.los_rate_guard_condition = _los_rate_guard_condition;
+		observer_msg.los_rate_guard_confidence = _los_rate_guard_confidence;
+		observer_msg.los_rate_guard_stress = _los_rate_guard_stress;
+		observer_msg.los_rate_guard_raw_step = _los_rate_guard_raw_step;
+		observer_msg.los_rate_guard_used_step = _los_rate_guard_used_step;
+		observer_msg.los_rate_guard_active = _los_rate_guard_active ? 1 : 0;
 		observer_msg.shadow_rate_raw_mag = PX4_ISFINITE(shadow_raw_mag) ? shadow_raw_mag : 0.f;
 		observer_msg.shadow_rate_filt_mag = PX4_ISFINITE(shadow_filt_mag) ? shadow_filt_mag : 0.f;
 		observer_msg.formal_shadow_rate_angle_deg = _shadow_formal_rate_angle_deg;
@@ -5658,7 +7240,8 @@ private:
 		observer_msg.miss_rate_mode = _diag_miss_rate_mode;
 
 		for (int i = 0; i < 3; ++i) {
-			observer_msg.formal_rate[i] = _los_dot_inertial_body(i);
+			observer_msg.formal_rate[i] = _los_dot_inertial_unguarded_body(i);
+			observer_msg.control_rate_guarded[i] = _los_dot_inertial_body(i);
 			observer_msg.shadow_rate_raw[i] = _shadow_los_dot_raw_body(i);
 			observer_msg.shadow_rate_filt[i] = _shadow_los_dot_filt_body(i);
 			observer_msg.formal_pred_los[i] = _los_control_body(i);
@@ -5677,27 +7260,63 @@ private:
 		pn_guidance_guidance_diag_s guidance_msg{};
 		guidance_msg.timestamp = now;
 		guidance_msg.seq = seq;
-		guidance_msg.version = 4;
+		guidance_msg.version = 12; // V23.05: fb10_s=GPS speed, fb_s=fused speed, fb_b=velocity confidence, vel_src=5
 
-		guidance_msg.vc_raw = _vc_raw;
-		guidance_msg.vc_filtered = _vc_filtered;
-		guidance_msg.vc_used = _vc_used;
+		guidance_msg.vc_r = _vc_raw;
+		guidance_msg.vc_f = _vc_filtered;
+		guidance_msg.vc_u = _vc_used;
 
-		guidance_msg.ekf_velocity[0] = _local_position.vx;
-		guidance_msg.ekf_velocity[1] = _local_position.vy;
-		guidance_msg.ekf_velocity[2] = _local_position.vz;
-		guidance_msg.ekf_speed = get_ekf_speed();
+		guidance_msg.ekf_v[0] = _local_position.vx;
+		guidance_msg.ekf_v[1] = _local_position.vy;
+		guidance_msg.ekf_v[2] = _local_position.vz;
+		guidance_msg.ekf_s = get_ekf_speed();
 
-		guidance_msg.speed_target = _last_speed_target;
-		guidance_msg.axial_used = _last_axial_used;
-		guidance_msg.axial_limit = _last_axial_limit_cmd;
-		guidance_msg.speed_brake = _last_speed_brake;
-		guidance_msg.bpn_scale = _last_bpn_scale;
+		guidance_msg.v_tgt = _last_speed_target;
+		guidance_msg.ax_u = _last_axial_used;
+		guidance_msg.ax_lim = _last_axial_limit_cmd;
+		guidance_msg.v_brk = _last_speed_brake;
+		guidance_msg.bpn_s = _last_bpn_scale;
+
+		guidance_msg.gu_n = _last_gimbal_unload_norm;
+		guidance_msg.gu_off = _last_gimbal_unload_offaxis_deg;
+		guidance_msg.gu_miss = _last_gimbal_unload_miss_deg;
+		guidance_msg.gu_act = _gimbal_unload_active ? 1 : 0;
+		guidance_msg.lg_alim = _los_rate_guard_accel_limit;
+		guidance_msg.lg_cond = _los_rate_guard_condition;
+		guidance_msg.lg_conf = _los_rate_guard_confidence;
+		guidance_msg.lg_str = _los_rate_guard_stress;
+		guidance_msg.pn_n = _pn_gain_effective;
+		guidance_msg.bpn_cap = _bpn_accel_cap_effective;
+		guidance_msg.bpn_vc = _bpn_vc_gain_used;
+		guidance_msg.auth_s = _bpn_authority_scale;
+		guidance_msg.auth_gap = _bpn_authority_att_gap_deg;
+		guidance_msg.tr_u = _terminal_response_urgency;
+		guidance_msg.tm_u = _terminal_miss_urgency;
+		guidance_msg.tc_u = _terminal_catchup_urgency;
+		guidance_msg.tg_u = _terminal_gain_urgency;
+		guidance_msg.vc_tgt = _bpn_vc_gain_cap_target;
+		guidance_msg.vc_sch = _bpn_vc_gain_cap_scheduled;
+		guidance_msg.tg_relax = _terminal_guard_relax;
+		guidance_msg.ts_floor = _terminal_slew_floor_deg_s;
+		guidance_msg.tl_floor = _terminal_lead_floor_deg;
+		guidance_msg.imu_age = (_imu_velocity_anchor_time > 0 && now >= _imu_velocity_anchor_time)
+			? (float)(now - _imu_velocity_anchor_time) * 1e-6f : NAN;
+		guidance_msg.imu_s = imu_velocity_available() ? _imu_velocity_ned.norm() : NAN;
+		guidance_msg.fb10_s = gps_velocity_fresh(now) ? gps_velocity_ned().norm() : NAN; // V23.05 raw GPS speed
+		guidance_msg.fb_s = _guidance_velocity_fused_initialized ? _guidance_velocity_fused_ned.norm() : NAN; // fused vector speed
+		guidance_msg.fb_b = _velocity_confidence; // V23.05 velocity confidence [0,1]
+		guidance_msg.jerk_lim = _last_bpn_jerk_limit;
+		guidance_msg.slew_lim = _last_attitude_slew_deg_s;
+		guidance_msg.lead_ms = (float)_last_control_extra_lead_us * 1e-3f;
+		guidance_msg.lg_act = _los_rate_guard_active ? 1 : 0;
+		guidance_msg.gld_raw = _gimbal_control_load;
+		guidance_msg.gld_sch = _gimbal_control_load_scheduled;
 
 		for (int i = 0; i < 3; ++i) {
-			guidance_msg.bpn_raw_body[i] = _diag_bpn_raw_body(i);
-			guidance_msg.bpn_used_body[i] = _diag_bpn_used_body(i);
-			guidance_msg.accel_cmd_ned[i] = _diag_accel_cmd_ned(i);
+			guidance_msg.bpn_raw[i] = _diag_bpn_raw_body(i);
+			guidance_msg.bpn_used[i] = _diag_bpn_used_body(i);
+			guidance_msg.acc_ned[i] = _diag_accel_cmd_ned(i);
+			guidance_msg.gu_a[i] = _gimbal_unload_assist_ned(i);
 		}
 
 		_diag_q_raw.copyTo(guidance_msg.q_raw);
@@ -5705,20 +7324,23 @@ private:
 		_diag_q_cmd.copyTo(guidance_msg.q_cmd);
 
 		const Quatf q_actual = current_attitude_q();
-		q_actual.copyTo(guidance_msg.q_actual);
+		q_actual.copyTo(guidance_msg.q_act);
 
-		guidance_msg.thrust_preview = _diag_thrust_preview;
-		guidance_msg.thrust_out = _diag_thrust_out;
+		guidance_msg.thr_p = _diag_thrust_preview;
+		guidance_msg.thr_o = _diag_thrust_out;
 
 		guidance_msg.state = (uint8_t)_state;
-		guidance_msg.rig_stage = (uint8_t)_rig_stage.load();
-		guidance_msg.vc_valid = _vc_valid ? 1 : 0;
-		guidance_msg.velocity_valid = velocity_valid() ? 1 : 0;
-		guidance_msg.guidance_valid = _diag_guidance_valid ? 1 : 0;
-		guidance_msg.slew_limited = _diag_slew_limited ? 1 : 0;
-		guidance_msg.lead_limited = _diag_lead_limited ? 1 : 0;
-		guidance_msg.cage_limited = _diag_cage_limited ? 1 : 0;
-		guidance_msg.alt_floor_active = _alt_floor_active ? 1 : 0;
+		guidance_msg.rig = (uint8_t)_rig_stage.load();
+		guidance_msg.vc_ok = _vc_valid ? 1 : 0;
+		guidance_msg.auth_act = _bpn_authority_active ? 1 : 0;
+		guidance_msg.term_act = _terminal_response_active ? 1 : 0;
+		guidance_msg.vel_src = guidance_velocity_source_code();
+		guidance_msg.vel_ok = velocity_valid() ? 1 : 0;
+		guidance_msg.guid_ok = _diag_guidance_valid ? 1 : 0;
+		guidance_msg.slew_l = _diag_slew_limited ? 1 : 0;
+		guidance_msg.lead_l = _diag_lead_limited ? 1 : 0;
+		guidance_msg.cage_l = _diag_cage_limited ? 1 : 0;
+		guidance_msg.alt_l = _alt_floor_active ? 1 : 0;
 
 		_pn_guidance_guidance_diag_pub.publish(guidance_msg);
 
@@ -5846,6 +7468,9 @@ private:
 		_diag_slew_limited = false;
 		_diag_lead_limited = false;
 		_diag_cage_limited = false;
+		_thrust_sync_filter_initialized = false;
+		_thrust_sync_correction_filtered = 0.f;
+		_thrust_sync_last_update_time = now;
 
 		publish_attitude_setpoint_internal(q_d, thrust_norm, now);
 	}
@@ -5924,6 +7549,12 @@ private:
 		if (_state == GuidanceState::TRANSITION || _state == GuidanceState::BPN) {
 			attitude_slew_deg_s = fminf(attitude_slew_deg_s, _gimbal_supervisor_slew_cap_deg_s);
 		}
+		if (_state == GuidanceState::BPN && _terminal_response_urgency > 0.f) {
+			// When the gimbal is already far off-axis / target is leaving center, body catch-up is safer
+			// than allowing the dynamic-load supervisor to hold the command at ~100deg/s indefinitely.
+			attitude_slew_deg_s = fmaxf(attitude_slew_deg_s, _terminal_slew_floor_deg_s);
+			attitude_slew_deg_s = fminf(attitude_slew_deg_s, TERMINAL_SLEW_ABS_MAX_DEG_S);
+		}
 		if (attitude_reset_guard_active(now)) {
 			attitude_slew_deg_s = fminf(attitude_slew_deg_s, ATT_RESET_GUARD_SLEW_CAP_DEG_S);
 		}
@@ -5965,6 +7596,9 @@ private:
 		// It is the main response to the flight where body rate reached ~110deg/s while the gimbal transiently lagged.
 		if (_state == GuidanceState::BPN) {
 			attitude_lead_max_deg = fminf(attitude_lead_max_deg, _gimbal_supervisor_lead_cap_deg);
+			if (_terminal_response_urgency > 0.f) {
+				attitude_lead_max_deg = fmaxf(attitude_lead_max_deg, _terminal_lead_floor_deg);
+			}
 		}
 		if (attitude_reset_guard_active(now)) {
 			attitude_lead_max_deg = fminf(attitude_lead_max_deg, ATT_RESET_GUARD_LEAD_CAP_DEG);
@@ -5983,9 +7617,39 @@ private:
 
 		_last_attitude_lead_deg = lead_angle_rad * 180.f / M_PI_F;
 
-		// V22.02: raw thrust is retained as preview only. Final collective uses q_cmd with vertical-support priority,
-		// preventing the V22.01 projection-only collapse toward MIN_THRUST when q_raw and q_cmd differ greatly.
-		const float thrust_cmd = commanded_thrust_norm_from_accel_and_attitude(accel_sp_ned, q_cmd);
+		// V23.14-SMOOTH: raw thrust is preview; final-q synchronization keeps vertical support, while only
+		// its CORRECTION relative to preview is low-pass filtered. EKF attitude reset is a reference-frame
+		// correction, not a physical thrust emergency, so it no longer bypasses this filter. Altitude-floor
+		// protection and LAUNCH_CLEARANCE keep the original immediate/re-seed behavior.
+		const float thrust_cmd_raw = commanded_thrust_norm_from_accel_and_attitude(accel_sp_ned, q_cmd);
+		const float thrust_correction = thrust_cmd_raw - thrust_norm;
+		float thrust_cmd = thrust_cmd_raw;
+		if (_alt_floor_active || _state == GuidanceState::LAUNCH_CLEARANCE) {
+			_thrust_sync_correction_filtered = thrust_correction;
+			_thrust_sync_filter_initialized = true;
+			_thrust_sync_last_update_time = now;
+		} else {
+			float dt_thr = LOOP_INTERVAL_US * 1e-6f;
+			if (_thrust_sync_last_update_time > 0 && now > _thrust_sync_last_update_time) {
+				dt_thr = math::constrain((float)(now - _thrust_sync_last_update_time) * 1e-6f, 0.001f, 0.10f);
+			}
+			_thrust_sync_last_update_time = now;
+			if (!_thrust_sync_filter_initialized || !PX4_ISFINITE(_thrust_sync_correction_filtered)) {
+				_thrust_sync_correction_filtered = thrust_correction;
+				_thrust_sync_filter_initialized = true;
+			} else {
+				const float alpha_thr = math::constrain(dt_thr / (THRUST_SYNC_CORRECTION_TAU + dt_thr), 0.f, 1.f);
+				_thrust_sync_correction_filtered += alpha_thr * (thrust_correction - _thrust_sync_correction_filtered);
+			}
+			thrust_cmd = math::constrain(thrust_norm + _thrust_sync_correction_filtered, MIN_THRUST, MAX_THRUST);
+		}
+
+		// V23.14-SMOOTH: keep final collective continuity across EKF attitude-reference resets.
+		// The reset guard still clamps axial/slew/lead upstream; only altitude-floor and launch-clearance
+		// remain true thrust-emergency bypasses.
+		const bool thrust_smoothing_bypass = _alt_floor_active
+			|| _state == GuidanceState::LAUNCH_CLEARANCE;
+		thrust_cmd = smooth_final_thrust(thrust_cmd, now, thrust_smoothing_bypass);
 
 		_diag_accel_cmd_ned = accel_sp_ned;
 		_diag_q_raw = q_raw;
@@ -6013,6 +7677,314 @@ private:
 		msg.valid = valid;
 
 		_guidance_accel_pub.publish(msg);
+	}
+
+	// ============================================================
+	// V22.08U terminal/collision-risk urgency with hysteresis hold.
+	// Image miss is direct terminal evidence.  Large mechanical off-axis only becomes terminal evidence
+	// when the airframe is already slew-limited or raw-vs-commanded attitude gap is significant, so a
+	// stable far-pointing gimbal does not unnecessarily bypass anti-hunting protection.
+	// ============================================================
+	float terminal_response_urgency(const uint64_t now)
+	{
+		if (_state != GuidanceState::BPN || _guidance_release_time == 0
+		    || now <= _guidance_release_time
+		    || (now - _guidance_release_time) < TERMINAL_RESPONSE_ENABLE_DELAY_US) {
+			_terminal_response_urgency = 0.f;
+			_terminal_miss_urgency = 0.f;
+			_terminal_catchup_urgency = 0.f;
+			_terminal_gain_urgency = 0.f;
+			_terminal_modelless_authority_urgency = 0.f;
+			_terminal_vertical_path_accel_filtered = 0.f;
+			_terminal_vertical_path_error_deg = 0.f;
+			_terminal_guard_relax = 0.f;
+			_terminal_catch_hold_until = 0;
+			_terminal_gain_hold_until = 0;
+			_terminal_urgency_last_update_time = now;
+			_terminal_slew_floor_deg_s = GUIDANCE_ATTITUDE_SLEW_DEG_S;
+			_terminal_lead_floor_deg = 0.f;
+			_terminal_response_active = false;
+			return 0.f;
+		}
+
+		// This helper is queried by LOS guard, Vc scheduling and authority matching in the same 50Hz cycle.
+		// Update the stateful hysteresis/filter only once per cycle; subsequent calls return the cached state.
+		if (_terminal_urgency_last_update_time > 0 && now > _terminal_urgency_last_update_time
+		    && (now - _terminal_urgency_last_update_time) < (LOOP_INTERVAL_US / 2)) {
+			return _terminal_response_urgency;
+		}
+		float dt = LOOP_INTERVAL_US * 1e-6f;
+		if (_terminal_urgency_last_update_time > 0 && now > _terminal_urgency_last_update_time) {
+			dt = math::constrain((float)(now - _terminal_urgency_last_update_time) * 1e-6f, 0.001f, 0.10f);
+		}
+		_terminal_urgency_last_update_time = now;
+
+		const float miss_az = LOS_INPUT_HAS_MISS_ANGLE ? _los.los_azimuth : _los_miss_az_est;
+		const float miss_el = LOS_INPUT_HAS_MISS_ANGLE ? _los.los_elevation : _los_miss_el_est;
+		float miss_deg = sqrtf(miss_az * miss_az + miss_el * miss_el) * 180.f / M_PI_F;
+		if (!PX4_ISFINITE(miss_deg)) { miss_deg = 0.f; }
+
+		float gap_deg = quat_angle_rad(_last_raw_q_sp, _last_q_sp) * 180.f / M_PI_F;
+		if (!PX4_ISFINITE(gap_deg)) { gap_deg = 0.f; }
+
+		const float miss_u = smoothstep01(math::constrain(
+			(miss_deg - TERMINAL_MISS_START_DEG)
+			/ fmaxf(TERMINAL_MISS_FULL_DEG - TERMINAL_MISS_START_DEG, 0.1f), 0.f, 1.f));
+		const float offaxis_u = smoothstep01(math::constrain(
+			(_gimbal_offaxis_deg - TERMINAL_OFFAXIS_START_DEG)
+			/ fmaxf(TERMINAL_OFFAXIS_FULL_DEG - TERMINAL_OFFAXIS_START_DEG, 0.1f), 0.f, 1.f));
+		const float gap_u = smoothstep01(math::constrain(
+			(gap_deg - TERMINAL_GAP_START_DEG)
+			/ fmaxf(TERMINAL_GAP_FULL_DEG - TERMINAL_GAP_START_DEG, 0.1f), 0.f, 1.f));
+
+		// Early near-miss evidence: inertial LOS rate is rising while there is meaningful closing speed
+		// and either the gimbal is mechanically far from the body axis or q_raw is already outrunning q_cmd.
+		const float los_rate_mag = PX4_ISFINITE(_los_dot_fused_raw_body.norm()) ? _los_dot_fused_raw_body.norm() : 0.f;
+		const float rate_u = smoothstep01(math::constrain(
+			(los_rate_mag - TERMINAL_LOS_RATE_START)
+			/ fmaxf(TERMINAL_LOS_RATE_FULL - TERMINAL_LOS_RATE_START, 0.01f), 0.f, 1.f));
+		const float vc_u = smoothstep01(math::constrain(
+			(fmaxf(_vc_used, 0.f) - TERMINAL_VC_START)
+			/ fmaxf(TERMINAL_VC_FULL - TERMINAL_VC_START, 0.1f), 0.f, 1.f));
+
+		// V23.12: keep a second, mode-neutral terminal evidence path strictly for control AUTHORITY.
+		// `_vc_used` contains the 28m/s tail-chase target-motion prior; during a real head-on encounter that prior
+		// can subtract closure and collapse `_vc_used` to zero even while ownship is still rapidly closing the LOS.
+		// Use the same bounded 0.60 ownship-only floor already proven in BPN Vc, but never feed this path into
+		// `calculate_control_extra_lead_us()`.  Thus gain/caps stay available without increasing prediction horizon.
+		const float vc_modelless = PX4_ISFINITE(_vc_aircraft_only)
+			? fmaxf(BPN_VC_MODELESS_FLOOR_SCALE * _vc_aircraft_only, 0.f) : 0.f;
+		const float vc_authority_proxy = fmaxf(fmaxf(_vc_used, 0.f), vc_modelless);
+		const float vc_authority_u = smoothstep01(math::constrain(
+			(vc_authority_proxy - TERMINAL_VC_START)
+			/ fmaxf(TERMINAL_VC_FULL - TERMINAL_VC_START, 0.1f), 0.f, 1.f));
+		const float modelless_authority_instant = rate_u * vc_authority_u;
+		const float modelless_tau = (modelless_authority_instant > _terminal_modelless_authority_urgency)
+			? TERMINAL_MODELESS_AUTH_ATTACK_TAU : TERMINAL_MODELESS_AUTH_RELEASE_TAU;
+		_terminal_modelless_authority_urgency += math::constrain(dt / (modelless_tau + dt), 0.f, 1.f)
+			* (modelless_authority_instant - _terminal_modelless_authority_urgency);
+		_terminal_modelless_authority_urgency =
+			math::constrain(_terminal_modelless_authority_urgency, 0.f, 1.f);
+
+		// V23.07: LOS-rate x closing-speed is itself terminal kinematic evidence.  The previous logic
+		// could suppress terminal response when the gimbal kept the target centered and q-gap stayed small.
+		const float kinematic_u = rate_u * vc_u;
+		const float geometry_collision_u = kinematic_u * fmaxf(0.65f * offaxis_u, gap_u);
+		const float collision_u = math::constrain(fmaxf(kinematic_u, geometry_collision_u), 0.f, 1.f);
+
+		const float slew_gate = _slew_active ? 1.f : 0.f;
+		const float catch_instant = math::constrain(fmaxf(miss_u,
+			fmaxf(offaxis_u * fmaxf(0.45f * slew_gate, gap_u), collision_u)), 0.f, 1.f);
+		// Gain/Vc release also responds to direct kinematic risk; pure off-axis alone is still insufficient.
+		const float gain_instant = math::constrain(fmaxf(miss_u, collision_u), 0.f, 1.f);
+
+		if (catch_instant >= TERMINAL_TRIGGER_LEVEL) {
+			_terminal_catch_hold_until = now + TERMINAL_HOLD_US;
+		}
+		if (gain_instant >= TERMINAL_TRIGGER_LEVEL) {
+			_terminal_gain_hold_until = now + TERMINAL_HOLD_US;
+		}
+
+		const float catch_target = fmaxf(catch_instant,
+			(now < _terminal_catch_hold_until) ? TERMINAL_HOLD_FLOOR : 0.f);
+		const float gain_target = fmaxf(gain_instant,
+			(now < _terminal_gain_hold_until) ? TERMINAL_HOLD_FLOOR : 0.f);
+
+		const float catch_tau = (catch_target > _terminal_catchup_urgency)
+			? TERMINAL_CATCH_ATTACK_TAU : TERMINAL_CATCH_RELEASE_TAU;
+		const float gain_tau = (gain_target > _terminal_gain_urgency)
+			? TERMINAL_GAIN_ATTACK_TAU : TERMINAL_GAIN_RELEASE_TAU;
+		_terminal_catchup_urgency += math::constrain(dt / (catch_tau + dt), 0.f, 1.f)
+			* (catch_target - _terminal_catchup_urgency);
+		_terminal_gain_urgency += math::constrain(dt / (gain_tau + dt), 0.f, 1.f)
+			* (gain_target - _terminal_gain_urgency);
+		_terminal_catchup_urgency = math::constrain(_terminal_catchup_urgency, 0.f, 1.f);
+		_terminal_gain_urgency = math::constrain(_terminal_gain_urgency, 0.f, 1.f);
+		_terminal_miss_urgency = miss_u;
+		_terminal_response_urgency = math::constrain(
+			fmaxf(_terminal_miss_urgency, _terminal_catchup_urgency), 0.f, 1.f);
+
+		// Guard release may also use collision-risk evidence, but remains partial; never disable anti-hunting.
+		const float guard_u = math::constrain(fmaxf(miss_u, 0.80f * collision_u), 0.f, 1.f);
+		_terminal_guard_relax = TERMINAL_STRESS_RELAX_MAX * guard_u;
+		_terminal_slew_floor_deg_s = lerp(GUIDANCE_ATTITUDE_SLEW_DEG_S, TERMINAL_SLEW_FLOOR_DEG_S,
+			_terminal_catchup_urgency);
+		_terminal_lead_floor_deg = TERMINAL_LEAD_FLOOR_DEG * _terminal_catchup_urgency;
+		_terminal_response_active = _terminal_response_urgency > 0.05f;
+		return _terminal_response_urgency;
+	}
+
+	float terminal_authority_gain_u() const
+	{
+		// V23.12: authority can be retained by either the original target-relative terminal evidence or
+		// the mode-neutral ownship-closure proxy.  This helper must NOT be used for LOS prediction lead.
+		return math::constrain(fmaxf(_terminal_gain_urgency,
+			_terminal_modelless_authority_urgency), 0.f, 1.f);
+	}
+
+	float update_bpn_vc_gain_cap(const uint64_t now)
+	{
+		terminal_response_urgency(now);
+		float dt = LOOP_INTERVAL_US * 1e-6f;
+		if (_bpn_vc_gain_cap_last_update_time > 0 && now > _bpn_vc_gain_cap_last_update_time) {
+			dt = math::constrain((float)(now - _bpn_vc_gain_cap_last_update_time) * 1e-6f, 0.001f, 0.10f);
+		}
+		_bpn_vc_gain_cap_last_update_time = now;
+		// Do not raise PN closing-speed gain aggressively while q_raw is already far ahead of q_cmd.
+		// V23.07: terminal Vc headroom is execution-aware; q-gap still limits how quickly the cap can rise above 18m/s.
+		float gap_deg = quat_angle_rad(_last_raw_q_sp, _last_q_sp) * 180.f / M_PI_F;
+		if (!PX4_ISFINITE(gap_deg)) { gap_deg = 0.f; }
+		const float gap_exec_u = 1.f - smoothstep01(math::constrain((gap_deg - 15.f) / 20.f, 0.f, 1.f));
+		const float gain_sched_u = terminal_authority_gain_u() * (0.35f + 0.65f * gap_exec_u);
+		_bpn_vc_gain_cap_target = lerp(BPN_VC_GAIN_CRUISE, BPN_VC_GAIN_MAX, gain_sched_u);
+		const float tau = (_bpn_vc_gain_cap_target > _bpn_vc_gain_cap_scheduled)
+			? BPN_VC_CAP_ATTACK_TAU : BPN_VC_CAP_RELEASE_TAU;
+		const float alpha = math::constrain(dt / (tau + dt), 0.f, 1.f);
+		_bpn_vc_gain_cap_scheduled += alpha * (_bpn_vc_gain_cap_target - _bpn_vc_gain_cap_scheduled);
+		_bpn_vc_gain_cap_scheduled = math::constrain(_bpn_vc_gain_cap_scheduled, BPN_VC_GAIN_CRUISE, BPN_VC_GAIN_MAX);
+		return _bpn_vc_gain_cap_scheduled;
+	}
+
+	// ============================================================
+	// V22.08S magnitude-only BPN control-authority matching.
+	// Direction is NEVER rotated or rate-limited here.  The previous-cycle raw-vs-commanded
+	// attitude gap is only used to reduce BPN magnitude when the airframe is already slew-limited,
+	// LOS guard stress is high, and the target remains close to image center.
+	// ============================================================
+	float update_bpn_authority_scale(const uint64_t now)
+	{
+		float dt = LOOP_INTERVAL_US * 1e-6f;
+		if (_bpn_authority_last_update_time > 0 && now > _bpn_authority_last_update_time) {
+			dt = math::constrain((float)(now - _bpn_authority_last_update_time) * 1e-6f, 0.001f, 0.10f);
+		}
+		_bpn_authority_last_update_time = now;
+
+		_bpn_authority_att_gap_deg = quat_angle_rad(_last_raw_q_sp, _last_q_sp) * 180.f / M_PI_F;
+		if (!PX4_ISFINITE(_bpn_authority_att_gap_deg)) { _bpn_authority_att_gap_deg = 0.f; }
+
+		const float miss_az = LOS_INPUT_HAS_MISS_ANGLE ? _los.los_azimuth : _los_miss_az_est;
+		const float miss_el = LOS_INPUT_HAS_MISS_ANGLE ? _los.los_elevation : _los_miss_el_est;
+		float miss_deg = sqrtf(miss_az * miss_az + miss_el * miss_el) * 180.f / M_PI_F;
+		if (!PX4_ISFINITE(miss_deg)) { miss_deg = BPN_AUTH_MISS_ZERO_DEG; }
+
+		const float gap_u = smoothstep01(math::constrain(
+			(_bpn_authority_att_gap_deg - BPN_AUTH_ATT_GAP_START_DEG)
+			/ fmaxf(BPN_AUTH_ATT_GAP_FULL_DEG - BPN_AUTH_ATT_GAP_START_DEG, 0.1f), 0.f, 1.f));
+		const float stress_u = smoothstep01(math::constrain(
+			(_los_rate_guard_stress - BPN_AUTH_STRESS_START)
+			/ fmaxf(BPN_AUTH_STRESS_FULL - BPN_AUTH_STRESS_START, 0.01f), 0.f, 1.f));
+		const float miss_u = 1.f - smoothstep01(math::constrain(
+			(miss_deg - BPN_AUTH_MISS_FULL_DEG)
+			/ fmaxf(BPN_AUTH_MISS_ZERO_DEG - BPN_AUTH_MISS_FULL_DEG, 0.1f), 0.f, 1.f));
+		// V22.08T: real flights showed q_raw-q_cmd can stay large even when guard stress temporarily falls.
+		// Keep stress as a weight, but no longer require high stress before magnitude matching can help.
+		const float stress_weight = lerp(BPN_AUTH_STRESS_FLOOR_WEIGHT, 1.f, stress_u);
+		const float demand = (_slew_active ? 1.f : 0.f) * gap_u * stress_weight * miss_u;
+		const float base_target_scale = lerp(1.f, BPN_AUTH_MIN_SCALE, math::constrain(demand, 0.f, 1.f));
+		terminal_response_urgency(now);
+		const float terminal_u = terminal_authority_gain_u();
+		// V23.12: mode-neutral terminal evidence may also release magnitude suppression; body catch-up alone still only releases slew/lead.
+		// Direction remains exactly the current raw BPN direction.
+		const float terminal_release_ceiling = (_slew_active && gap_u > 0.f) ? BPN_AUTH_TERMINAL_MAX_SCALE : 1.f;
+		const float target_scale = lerp(base_target_scale, terminal_release_ceiling, terminal_u);
+		const float release_tau = lerp(BPN_AUTH_RELEASE_TAU, TERMINAL_AUTH_RELEASE_TAU, terminal_u);
+		const float tau = (target_scale < _bpn_authority_scale) ? BPN_AUTH_ATTACK_TAU : release_tau;
+		const float alpha = math::constrain(dt / (tau + dt), 0.f, 1.f);
+		_bpn_authority_scale += alpha * (target_scale - _bpn_authority_scale);
+		_bpn_authority_scale = math::constrain(_bpn_authority_scale, BPN_AUTH_MIN_SCALE, 1.f);
+		_bpn_authority_active = _bpn_authority_scale < 0.995f;
+		return _bpn_authority_scale;
+	}
+
+	// ============================================================
+	// V23.12 terminal vertical flight-path convergence.
+	//
+	// gamma_up = atan2(climb_speed, horizontal_speed), positive upward.
+	// lambda_e = LOS elevation, positive when target is above ownship.
+	// A bounded acceleration normal to the current velocity is added in the vertical plane:
+	//   a_gamma ~= V * (lambda_e - gamma_up) / tau
+	// This is symmetric (can correct both below-target and above-target passes), carries no range/altitude
+	// setpoint, and does not add axial acceleration.  It is gated only by terminal AUTHORITY evidence;
+	// prediction lead remains on the original V23.11 scheduling path.
+	// ============================================================
+	Vector3f calculate_terminal_vertical_path_assist_ned(const Vector3f &los_ned)
+	{
+		_terminal_vertical_path_error_deg = 0.f;
+		if (!TERMINAL_VERTICAL_PATH_ENABLED) {
+			_terminal_vertical_path_accel_filtered = 0.f;
+			return Vector3f{0.f, 0.f, 0.f};
+		}
+
+		Vector3f velocity_ned;
+		if (!get_guidance_velocity_ned(velocity_ned)
+		    || !PX4_ISFINITE(los_ned(0)) || !PX4_ISFINITE(los_ned(1)) || !PX4_ISFINITE(los_ned(2))) {
+			_terminal_vertical_path_accel_filtered = 0.f;
+			return Vector3f{0.f, 0.f, 0.f};
+		}
+
+		const float vh = sqrtf(velocity_ned(0) * velocity_ned(0) + velocity_ned(1) * velocity_ned(1));
+		const float speed = velocity_ned.norm();
+		const float los_h = sqrtf(los_ned(0) * los_ned(0) + los_ned(1) * los_ned(1));
+
+		if (!PX4_ISFINITE(vh) || !PX4_ISFINITE(speed) || speed < 5.f || vh < 3.f
+		    || !PX4_ISFINITE(los_h) || los_h < 1e-3f) {
+			_terminal_vertical_path_accel_filtered = 0.f;
+			return Vector3f{0.f, 0.f, 0.f};
+		}
+
+		const float climb_speed = -velocity_ned(2); // NED: -Vz is upward
+		const float gamma_up = atan2f(climb_speed, vh);
+		const float los_elev_up = atan2f(-los_ned(2), los_h);
+		float gamma_error = los_elev_up - gamma_up; // positive -> flight path must bend upward
+		if (!PX4_ISFINITE(gamma_error)) {
+			_terminal_vertical_path_accel_filtered = 0.f;
+			return Vector3f{0.f, 0.f, 0.f};
+		}
+
+		_terminal_vertical_path_error_deg = gamma_error * 180.f / M_PI_F;
+		const float dead = TERMINAL_VERTICAL_PATH_ERROR_DEADBAND_DEG * M_PI_F / 180.f;
+		if (fabsf(gamma_error) <= dead) {
+			gamma_error = 0.f;
+		} else {
+			gamma_error -= copysignf(dead, gamma_error);
+		}
+
+		const float authority_u = terminal_authority_gain_u();
+		const float gate_terminal = smoothstep01(math::constrain(
+			(authority_u - TERMINAL_VERTICAL_PATH_GATE_START)
+			/ fmaxf(TERMINAL_VERTICAL_PATH_GATE_FULL - TERMINAL_VERTICAL_PATH_GATE_START, 0.01f),
+			0.f, 1.f));
+		// At ~48-49m/s, waiting for strong terminal evidence leaves too little time to close vertical path error.
+		// Keep a filtered 70% base authority, then blend smoothly to the existing terminal gate.
+		const float gate_u = math::constrain(TERMINAL_VERTICAL_PATH_GATE_BASE
+			+ (1.f - TERMINAL_VERTICAL_PATH_GATE_BASE) * gate_terminal, 0.f, 1.f);
+
+		float accel_target = speed * gamma_error / fmaxf(TERMINAL_VERTICAL_PATH_TRACK_TAU, 0.1f);
+		accel_target = math::constrain(accel_target,
+			-TERMINAL_VERTICAL_PATH_ACCEL_MAX, TERMINAL_VERTICAL_PATH_ACCEL_MAX) * gate_u;
+
+		const float dt = LOOP_INTERVAL_US * 1e-6f;
+		const float alpha = math::constrain(dt / (TERMINAL_VERTICAL_PATH_FILTER_TAU + dt), 0.f, 1.f);
+		_terminal_vertical_path_accel_filtered += alpha
+			* (accel_target - _terminal_vertical_path_accel_filtered);
+		_terminal_vertical_path_accel_filtered = math::constrain(_terminal_vertical_path_accel_filtered,
+			-TERMINAL_VERTICAL_PATH_ACCEL_MAX, TERMINAL_VERTICAL_PATH_ACCEL_MAX);
+
+		if (fabsf(_terminal_vertical_path_accel_filtered) < 1e-4f) {
+			return Vector3f{0.f, 0.f, 0.f};
+		}
+
+		const Vector3f horizontal_dir{velocity_ned(0) / vh, velocity_ned(1) / vh, 0.f};
+		const Vector3f z_up{0.f, 0.f, -1.f};
+		const float cos_gamma = vh / speed;
+		const float sin_gamma = climb_speed / speed;
+		Vector3f gamma_up_normal = z_up * cos_gamma - horizontal_dir * sin_gamma;
+		const float nn = gamma_up_normal.norm();
+		if (!PX4_ISFINITE(nn) || nn < 1e-3f) {
+			return Vector3f{0.f, 0.f, 0.f};
+		}
+		gamma_up_normal /= nn;
+		return gamma_up_normal * _terminal_vertical_path_accel_filtered;
 	}
 
 	// ============================================================
@@ -6073,13 +8045,27 @@ private:
 			? (_los_dot_inertial_body - _truth_los_dot_body).norm()
 			: 0.f;
 
+		// V23.07: normal BPN accepts up to 18m/s measured closure. Terminal urgency may smoothly
+		// release a small additional headroom to 20m/s while keeping the same positive-scalar Vc topology.
+		const float vc_cap_scheduled = update_bpn_vc_gain_cap(now);
+		// V23.09 mode-agnostic closure floor: with no target velocity/heading measurement we must not
+		// assume every target is tail-chase.  The compensated tail-chase estimate remains available,
+		// but PN is allowed to use a bounded fraction of the ownship LOS-closing projection.
+		// The 0.45 scale limits tail-chase overestimate while still preventing a head-on target from being treated as near-zero closure; for a
+		// head-on target it prevents the first ~1s of near-zero PN authority seen in V23.08 logs.
+		const float vc_modelless = PX4_ISFINITE(_vc_aircraft_only)
+			? fmaxf(BPN_VC_MODELESS_FLOOR_SCALE * _vc_aircraft_only, 0.f) : 0.f;
+		const float vc_candidate = fmaxf(_vc_used, vc_modelless);
+		const float vc_bpn = math::constrain(vc_candidate, 0.f, vc_cap_scheduled);
+		_bpn_vc_gain_used = vc_bpn;
+
 		// A/B原始BPN诊断：SITL保留truth/recon比较；真机RECON使用实际current-time预测链。
 		_last_bpn_truth_body_raw.zero();
 		_last_bpn_recon_body_raw.zero();
 
 		if (truth_ready) {
 			const Vector3f truth_guidance = px4_body_to_guidance(_truth_los_dot_body);
-			const Vector3f bpn_truth_guidance = calculate_bpn_body(los_guidance, truth_guidance, _vc_used);
+			const Vector3f bpn_truth_guidance = calculate_bpn_body(los_guidance, truth_guidance, vc_bpn);
 			_last_bpn_truth_body_raw = guidance_to_px4_body(bpn_truth_guidance);
 		}
 
@@ -6091,13 +8077,19 @@ private:
 			}
 			const Vector3f recon_los_guidance = px4_body_to_guidance(recon_los_body);
 			const Vector3f recon_dot_guidance = px4_body_to_guidance(recon_dot_body);
-			const Vector3f bpn_recon_guidance = calculate_bpn_body(recon_los_guidance, recon_dot_guidance, _vc_used);
+			const Vector3f bpn_recon_guidance = calculate_bpn_body(recon_los_guidance, recon_dot_guidance, vc_bpn);
 			_last_bpn_recon_body_raw = guidance_to_px4_body(bpn_recon_guidance);
 		}
 
 		_last_los_rate_mag = los_dot_guidance.norm();
-		_last_speed_target =
-			calculate_guidance_speed_target(_last_los_rate_mag);
+		float raw_speed_target = calculate_guidance_speed_target(_last_los_rate_mag);
+
+		// V23.04: range loss may lower the far-field target only to 45m/s; the target itself is slew-limited
+		// so a fresh/stale range transition cannot create a 48->45m/s setpoint step.
+		if (FAST_APPROACH_REQUIRE_RANGE && !target_range_fresh(now)) {
+			raw_speed_target = fminf(raw_speed_target, FAST_APPROACH_NO_RANGE_SPEED_CAP);
+		}
+		update_smoothed_speed_target(raw_speed_target, now);
 
 		const float guidance_speed = get_guidance_speed();
 
@@ -6105,12 +8097,11 @@ private:
 		update_gimbal_protect_schedule(now);
 
 		if (PX4_ISFINITE(guidance_speed)) {
-			_last_speed_axial_scale =
-				calculate_axial_speed_scale(
-					guidance_speed,
-					_last_speed_target);
-
-			const float desired_axial_limit = AXIAL_ACCEL_MAX * _last_speed_axial_scale;
+			const float speed_axial_limit = calculate_axial_speed_accel_cmd(guidance_speed, _last_speed_target, now);
+			_last_speed_axial_scale = math::constrain(speed_axial_limit / fmaxf(AXIAL_ACCEL_MAX, 0.1f), 0.f, 1.f);
+			const float fallback_axial_cap = lerp(AXIAL_ACCEL_MAX, AXIAL_ACCEL_LONGTERM_FALLBACK,
+				math::constrain(_longterm_velocity_fallback_blend, 0.f, 1.f));
+			const float desired_axial_limit = fminf(speed_axial_limit, fallback_axial_cap);
 			// If velocity validity has just recovered, blend back instead of stepping 3->5m/s^2.
 			if (!_last_guidance_speed_valid && PX4_ISFINITE(_last_axial_limit_cmd) && _last_axial_limit_cmd > 0.f) {
 				const float dt_ax = LOOP_INTERVAL_US * 1e-6f;
@@ -6122,7 +8113,7 @@ private:
 			_last_guidance_speed_valid = true;
 
 		} else {
-			// V22.01: velocity source unavailable. Keep the conservative 3m/s^2 target,
+			// V22.08S: all velocity sources unavailable (including vector fallback). Keep the conservative target,
 			// but blend toward it so EKF/IMU expiry does not create a collective-thrust step.
 			const float degraded_scale =
 				math::constrain(AXIAL_ACCEL_DEGRADED_NO_VEL / fmaxf(AXIAL_ACCEL_MAX, 0.1f), 0.f, 1.f);
@@ -6141,9 +8132,13 @@ private:
 		// V22.03: early post-RELEASE axial cap. This is an upper bound only; speed taper/degraded logic may command less.
 		_last_axial_limit_cmd = fminf(_last_axial_limit_cmd, _last_gimbal_protect_axial_cap);
 
-		// V22.06: gimbal-load protection is transparent in the safe region and progressively lowers only
-		// the forward/axial demand when the gimbal is approaching its high-dynamic envelope.
+		// V22.07: gimbal-load protection remains transparent in the safe region and progressively lowers only
+		// the forward/axial demand when the gimbal is approaching its high-dynamic envelope; floor is now 5.5m/s^2.
 		_last_axial_limit_cmd = fminf(_last_axial_limit_cmd, _gimbal_supervisor_axial_cap);
+
+		// V23.05: preserve the 45~48m/s target, but do not sustain near-full thrust when the velocity
+		// observations strongly disagree.  The cap itself is filtered in update_guidance_velocity_fusion().
+		_last_axial_limit_cmd = fminf(_last_axial_limit_cmd, _velocity_confidence_axial_cap);
 
 		// EKF attitude/yaw reset guard: keep the airframe calm for a short window while all reference-linked
 		// states settle.  Lateral BPN remains available; the first action is simply to stop accelerating hard.
@@ -6151,15 +8146,27 @@ private:
 			_last_axial_limit_cmd = fminf(_last_axial_limit_cmd, ATT_RESET_GUARD_AXIAL_CAP);
 		}
 
-		// 当前真正用于控制的BPN。
-		const Vector3f bpn_accel_guidance =
+		// V22.08 control BPN: base PN law first, then smoothly lower gain/magnitude only while the
+		// LOS-rate angular-acceleration guard says the measured rate is changing implausibly fast.
+		Vector3f bpn_accel_guidance =
 			calculate_bpn_body(
 				los_guidance,
 				los_dot_guidance,
-				_vc_used);
+				vc_bpn);
+		if (PN_N > FLT_EPSILON) {
+			bpn_accel_guidance *= _pn_gain_effective / PN_N;
+		}
+		const float bpn_guard_norm = bpn_accel_guidance.norm();
+		if (PX4_ISFINITE(bpn_guard_norm) && bpn_guard_norm > _bpn_accel_cap_effective
+		    && bpn_guard_norm > FLT_EPSILON) {
+			bpn_accel_guidance *= _bpn_accel_cap_effective / bpn_guard_norm;
+		}
 
-		_last_bpn_norm_raw =
-			bpn_accel_guidance.norm();
+		// V22.08S: magnitude-only authority matching.  The scale is a positive scalar, so BPN direction
+		// remains exactly the direction requested by the current LOS/PN solution.
+		bpn_accel_guidance *= update_bpn_authority_scale(now);
+
+		_last_bpn_norm_raw = bpn_accel_guidance.norm();
 
 		const Vector3f los_body = los_body_control;
 
@@ -6183,11 +8190,13 @@ private:
 			R_nb * bpn_accel_body_raw;
 
 		// V22.03: during the first 1.5s after RELEASE, release lateral authority from 75% to 100%.
-		// Apply this before the existing NED jerk limiter so the limiter state follows the actually permitted command.
 		const Vector3f bpn_accel_ned_release_limited =
 			bpn_accel_ned_raw * _last_gimbal_protect_bpn_scale;
 
-		// V22.02: shape only the lateral BPN vector; axial acceleration and speed-brake remain independent.
+		// V22.08U final: keep the proven current-direction BPN path intact.
+		// A current-frame executability governor was evaluated in replay/closed-loop simulation, but it
+		// reduced miss distance robustness in high-disturbance cases, so it is intentionally NOT active.
+		// The existing NED jerk limiter remains the only acceleration-rate shaping here.
 		Vector3f bpn_accel_ned_shaped =
 			limit_bpn_accel_jerk_ned(bpn_accel_ned_release_limited, now);
 
@@ -6222,10 +8231,29 @@ private:
 			}
 		}
 
-		// Keep the total lateral command inside the existing BPN envelope even after the weak centering assist.
+		// V22.07 mechanical gimbal unloading: move the airframe zero-boresight toward the actual gimbal
+		// center while keeping the added term perpendicular to target LOS.  This complements V22.05:
+		// V22.05 removes target-vs-gimbal image miss; V22.07 removes gimbal-vs-airframe mechanical offset.
+		const Vector3f gimbal_unload_assist_ned = calculate_gimbal_unload_assist_ned(R_nb, los_ned, now);
+		bpn_accel_ned_shaped += gimbal_unload_assist_ned;
+
+		// V23.12: small symmetric flight-path/LOS-elevation convergence term.  It is added to the lateral
+		// allocation BEFORE the execution-aware total cap, so thrust/BPN authority limits still dominate.
+		bpn_accel_ned_shaped += calculate_terminal_vertical_path_assist_ned(los_ned);
+
+		// V23.08: keep the final lateral sum inside the same execution-aware terminal envelope used by
+		// the PN/BPN cap.  Far-field stays at 16m/s^2; a well-tracked terminal maneuver may reach 32.
+		float final_att_exec_err_deg = attitude_error_angle_deg();
+		if (!PX4_ISFINITE(final_att_exec_err_deg)) { final_att_exec_err_deg = TERMINAL_EXEC_ATT_ERR_FULL_DEG; }
+		const float final_exec_u = 1.f - smoothstep01(math::constrain(
+			(final_att_exec_err_deg - TERMINAL_EXEC_ATT_ERR_START_DEG)
+			/ fmaxf(TERMINAL_EXEC_ATT_ERR_FULL_DEG - TERMINAL_EXEC_ATT_ERR_START_DEG, 0.1f), 0.f, 1.f));
+		const float final_terminal_u = terminal_authority_gain_u()
+			* (TERMINAL_EXEC_EXTRA_MIN_SCALE + (1.f - TERMINAL_EXEC_EXTRA_MIN_SCALE) * final_exec_u);
+		const float shaped_total_cap = lerp(BPN_ACCEL_MAX, TERMINAL_BPN_ACCEL_MAX, final_terminal_u);
 		const float shaped_total_norm = bpn_accel_ned_shaped.norm();
-		if (PX4_ISFINITE(shaped_total_norm) && shaped_total_norm > BPN_ACCEL_MAX && shaped_total_norm > FLT_EPSILON) {
-			bpn_accel_ned_shaped *= BPN_ACCEL_MAX / shaped_total_norm;
+		if (PX4_ISFINITE(shaped_total_norm) && shaped_total_norm > shaped_total_cap && shaped_total_norm > FLT_EPSILON) {
+			bpn_accel_ned_shaped *= shaped_total_cap / shaped_total_norm;
 		}
 
 		const Vector3f bpn_accel_body_shaped =
@@ -6235,8 +8263,30 @@ private:
 		float bpn_scale = 1.f;
 		float predicted_thrust = 0.f;
 
+		// V23.04 high-speed axial-direction unloading.  At high speed / high LOS rate the 40+ m/s^2
+		// drag-compensation vector must not rotate one-for-one with the terminal LOS.  Blend it toward
+		// the current flight-path direction; BPN remains the lateral steering authority.
+		Vector3f axial_dir_ned = los_ned;
+		Vector3f axial_velocity_ned;
+		if (get_guidance_velocity_ned(axial_velocity_ned)) {
+			const float axial_speed = axial_velocity_ned.norm();
+			if (PX4_ISFINITE(axial_speed) && axial_speed > 1.f) {
+				const Vector3f track_dir = axial_velocity_ned / axial_speed;
+				const float speed_u = smoothstep01(math::constrain(
+					(axial_speed - AXIAL_TRACK_BLEND_SPEED_START_MPS)
+					/ fmaxf(AXIAL_TRACK_BLEND_SPEED_FULL_MPS - AXIAL_TRACK_BLEND_SPEED_START_MPS, 0.1f), 0.f, 1.f));
+				const float rate_u = smoothstep01(math::constrain(
+					(_last_los_rate_mag - AXIAL_TRACK_BLEND_LOS_RATE_START)
+					/ fmaxf(AXIAL_TRACK_BLEND_LOS_RATE_FULL - AXIAL_TRACK_BLEND_LOS_RATE_START, 0.01f), 0.f, 1.f));
+				const float blend = AXIAL_TRACK_BLEND_MAX * speed_u * rate_u;
+				Vector3f blended = los_ned * (1.f - blend) + track_dir * blend;
+				const float bn = blended.norm();
+				if (PX4_ISFINITE(bn) && bn > 1e-3f) { axial_dir_ned = blended / bn; }
+			}
+		}
+
 		allocate_guidance_acceleration(
-			los_ned,
+			axial_dir_ned,
 			bpn_accel_ned_shaped,
 			_last_axial_limit_cmd,
 			GUIDANCE_THRUST_LIMIT,
@@ -6244,6 +8294,10 @@ private:
 			axial_used,
 			bpn_scale,
 			predicted_thrust);
+
+		// V23.11: limit only excessive UPWARD AXIAL climb momentum.  The BPN normal-acceleration
+		// component is left untouched so terminal vertical miss correction keeps full authority.
+		apply_vertical_approach_corridor(accel_sp_ned, los_ned, axial_dir_ned, axial_used);
 
 		float speed_brake_mag = 0.f;
 
@@ -6253,6 +8307,10 @@ private:
 				speed_brake_mag);
 
 		_last_speed_brake = speed_brake_mag;
+
+		// U4 predictive stand-off guard: below the stopping-distance envelope it owns only the LOS-axis
+		// acceleration; lateral BPN remains untouched. 5m is an emergency floor, normal settling is 7m.
+		apply_proximity_follow_guard(accel_sp_ned, los_ned, now);
 
 		bpn_accel_body =
 			bpn_accel_body_shaped * bpn_scale;
@@ -6267,6 +8325,88 @@ private:
 		_diag_bpn_used_body = bpn_accel_body;
 
 		return true;
+	}
+
+
+	// ============================================================
+	// V23.09 mode-agnostic vertical approach corridor
+	//
+	// PX4 NED: +Z is down.  No fixed below-target altitude is commanded because range is unavailable.
+	// Compare the actual velocity flight-path angle gamma with target LOS elevation.  When gamma becomes
+	// excessively steeper than LOS, V23.11 suppresses only a bounded fraction of the UPWARD AXIAL speed-hold
+	// contribution.  BPN vertical normal acceleration is never scaled here, and terminal urgency smoothly
+	// releases the corridor to zero so final height error can close naturally.  No active downward bias is added.
+	// ============================================================
+	void apply_vertical_approach_corridor(Vector3f &accel_sp_ned, const Vector3f &los_ned,
+						const Vector3f &axial_dir_ned, const float axial_used)
+	{
+		_vertical_corridor_correction_mps2 = 0.f;
+		_vertical_corridor_gamma_error_deg = 0.f;
+		if (!VERTICAL_CORRIDOR_ENABLED) {
+			_vertical_corridor_urgency = 0.f;
+			return;
+		}
+
+		float urgency_target = 0.f;
+		bool geometry_valid = false;
+
+		Vector3f velocity_ned;
+		if (get_guidance_velocity_ned(velocity_ned)
+		    && PX4_ISFINITE(los_ned(0)) && PX4_ISFINITE(los_ned(1)) && PX4_ISFINITE(los_ned(2))) {
+			const float vh = sqrtf(velocity_ned(0) * velocity_ned(0) + velocity_ned(1) * velocity_ned(1));
+			const float los_h = sqrtf(los_ned(0) * los_ned(0) + los_ned(1) * los_ned(1));
+
+			if (PX4_ISFINITE(vh) && vh >= 3.f && PX4_ISFINITE(velocity_ned(2))
+			    && PX4_ISFINITE(los_h) && los_h >= 1e-3f) {
+				geometry_valid = true;
+				const float los_elev_up = atan2f(-los_ned(2), los_h); // + means target above ownship
+				const float climb_speed = -velocity_ned(2);           // + means ownship climbing
+				const float gamma_up = atan2f(climb_speed, vh);
+				const float terminal_u = smoothstep01(math::constrain(_terminal_gain_urgency, 0.f, 1.f));
+				const float margin_deg = lerp(VERTICAL_CORRIDOR_MARGIN_FAR_DEG,
+					VERTICAL_CORRIDOR_MARGIN_TERMINAL_DEG, terminal_u);
+				const float gamma_des = los_elev_up - margin_deg * M_PI_F / 180.f;
+				const float gamma_error = gamma_up - gamma_des;
+				_vertical_corridor_gamma_error_deg = gamma_error * 180.f / M_PI_F;
+
+				const float gamma_dead = VERTICAL_CORRIDOR_GAMMA_DEADBAND_DEG * M_PI_F / 180.f;
+				if (PX4_ISFINITE(gamma_error) && gamma_error > gamma_dead) {
+					const float angle_excess = gamma_error - gamma_dead;
+					urgency_target = smoothstep01(math::constrain(
+						angle_excess / (VERTICAL_CORRIDOR_FULL_SPAN_DEG * M_PI_F / 180.f), 0.f, 1.f));
+				}
+			}
+		}
+
+		// V23.11: LPF the corridor authority itself.  This removes the previous cycle-to-cycle
+		// "squeeze/release" feel when gamma hovered near the threshold.
+		if (!geometry_valid) { urgency_target = 0.f; }
+		const float tau = (urgency_target > _vertical_corridor_urgency)
+			? VERTICAL_CORRIDOR_ATTACK_TAU : VERTICAL_CORRIDOR_RELEASE_TAU;
+		const float dt = LOOP_INTERVAL_US * 1e-6f;
+		_vertical_corridor_urgency += math::constrain(dt / (tau + dt), 0.f, 1.f)
+			* (urgency_target - _vertical_corridor_urgency);
+		_vertical_corridor_urgency = math::constrain(_vertical_corridor_urgency, 0.f, 1.f);
+
+		if (!geometry_valid || !PX4_ISFINITE(axial_used) || axial_used <= 0.f
+		    || !PX4_ISFINITE(axial_dir_ned(2))) {
+			return;
+		}
+
+		const float terminal_u = smoothstep01(math::constrain(_terminal_gain_urgency, 0.f, 1.f));
+		const float max_suppress = lerp(VERTICAL_CORRIDOR_MAX_AXIAL_SUPPRESS_FAR,
+			VERTICAL_CORRIDOR_MAX_AXIAL_SUPPRESS_TERMINAL, terminal_u);
+		const float suppress = math::constrain(max_suppress * _vertical_corridor_urgency, 0.f, 1.f);
+
+		// axial_dir_ned(2) < 0 means the axial speed-hold vector is contributing UPWARD acceleration.
+		// Remove only a bounded fraction of that axial contribution.  Never scale accel_sp_ned.z as a whole:
+		// the BPN vertical normal-acceleration component must retain full authority to close terminal height error.
+		const float axial_vertical = axial_used * axial_dir_ned(2);
+		if (axial_vertical < 0.f && suppress > 0.f) {
+			const float correction_down = -axial_vertical * suppress;
+			accel_sp_ned(2) += correction_down;
+			_vertical_corridor_correction_mps2 = correction_down;
+		}
 	}
 
 
@@ -6333,6 +8473,7 @@ private:
 	void enter_wait_release(const uint64_t now)
 	{
 		reset_bpn_jerk_limiter();
+		reset_gimbal_unload_assist();
 		reset_gimbal_protect_window();
 		_hold_q = current_attitude_q();
 
@@ -6387,6 +8528,8 @@ private:
 	void enter_bpn_active(const uint64_t now)
 	{
 		reset_bpn_jerk_limiter();
+		reset_thrust_output_smoother();
+		reset_gimbal_unload_assist();
 		start_gimbal_protect_window(now);
 		_hold_q = current_attitude_q();
 		_hold_q.normalize();
@@ -6399,6 +8542,12 @@ private:
 		_lead_active = false;
 		_last_raw_q_step_deg = 0.f;
 		_last_attitude_lead_deg = 0.f;
+
+		// V23.04: each RELEASE starts the high-speed speed controller from a deterministic state.
+		_last_speed_target = GUIDANCE_SPEED_CRUISE;
+		_speed_target_last_update_time = 0;
+		_axial_speed_cmd_filtered = 0.f;
+		_axial_speed_cmd_last_update_time = 0;
 
 		// RELEASE高度继续作为掉高保护参考；虽然不再经过CLEARANCE，ALT floor仍在run_bpn()中生效。
 		if (_local_position.z_valid && PX4_ISFINITE(_local_position.z)) {
@@ -6432,6 +8581,7 @@ private:
 		_launch_sequence_complete = true;
 
 		// V21.4: RELEASE瞬间锁存当前Commander模式，后续任何模式变化都触发RC/系统接管。
+		reset_rtl_handover();
 		_rc_override_latched = false;
 		_guidance_release_nav_state = _vehicle_status.nav_state;
 		_guidance_release_nav_state_valid = true;
@@ -6455,6 +8605,7 @@ private:
 	void enter_launch_clearance(const uint64_t now)
 	{
 		reset_bpn_jerk_limiter();
+		reset_gimbal_unload_assist();
 		start_gimbal_protect_window(now);
 		_hold_q = current_attitude_q();
 
@@ -6483,6 +8634,7 @@ private:
 		_transition_phase = 0.f;
 
 		// V21.4: legacy RELEASE路径同样建立模式基线。
+		reset_rtl_handover();
 		_rc_override_latched = false;
 		_guidance_release_nav_state = _vehicle_status.nav_state;
 		_guidance_release_nav_state_valid = true;
@@ -6704,6 +8856,7 @@ private:
 		}
 		_last_valid_guidance_accel_ned = accel_sp_ned;
 		_last_valid_guidance_bpn_body = bpn_accel_body;
+		_last_valid_guidance_bpn_ned = Dcmf{current_attitude_q()} * bpn_accel_body;
 		_last_valid_guidance_cmd_time = now;
 		_last_valid_guidance_cmd_valid = true;
 	}
@@ -6712,6 +8865,7 @@ private:
 	{
 		_target_loss_start_time = 0;
 		_target_loss_hold_logged = false;
+		_target_loss_coast_logged = false;
 	}
 
 	bool hold_last_guidance_during_target_loss(const uint64_t now)
@@ -6744,6 +8898,100 @@ private:
 			PX4_WARN("TARGET LOSS grace: hold last valid guidance for <=%ums",
 				 (unsigned)(TARGET_LOSS_GRACE_US / 1000ULL));
 			_target_loss_hold_logged = true;
+		}
+		return true;
+	}
+
+	// V23.06 short visual-loss coast. The first 250ms still use the exact cached command above.
+	// From 250~500ms, only BPN state is allowed to coast: keep speed/drag compensation along the
+	// current flight path, smoothly remove the stale lateral BPN vector, and retain the existing
+	// thrust/altitude/speed-brake protections. This gives the vision tracker time to reacquire
+	// without blindly steering on a half-second-old LOS.
+	bool coast_guidance_during_target_loss(const uint64_t now, const uint64_t loss_elapsed)
+	{
+		if (_state != GuidanceState::BPN
+		    || loss_elapsed <= TARGET_LOSS_GRACE_US
+		    || loss_elapsed > TARGET_LOSS_COAST_MAX_US
+		    || !_last_valid_guidance_cmd_valid) {
+			return false;
+		}
+
+		const float coast_u = math::constrain(
+			(float)(loss_elapsed - TARGET_LOSS_GRACE_US)
+			/ (float)(TARGET_LOSS_COAST_MAX_US - TARGET_LOSS_GRACE_US), 0.f, 1.f);
+		// Smooth 1->0 lateral authority across the coast window; zero end-slope avoids a step at 500ms.
+		const float bpn_keep = 1.f - smoothstep01(coast_u);
+
+		Vector3f velocity_ned;
+		Vector3f track_dir{0.f, 0.f, 0.f};
+		float guidance_speed = NAN;
+		if (get_guidance_velocity_ned(velocity_ned)) {
+			guidance_speed = velocity_ned.norm();
+			if (PX4_ISFINITE(guidance_speed) && guidance_speed > 1.f) {
+				track_dir = velocity_ned / guidance_speed;
+			}
+		}
+
+		const float track_norm = track_dir.norm();
+		if (!PX4_ISFINITE(track_norm) || track_norm < 0.5f) {
+			Vector3f cached_axial = _last_valid_guidance_accel_ned - _last_valid_guidance_bpn_ned;
+			const float n = cached_axial.norm();
+			if (PX4_ISFINITE(n) && n > 0.5f) {
+				track_dir = cached_axial / n;
+			} else {
+				const Dcmf R_nb{current_attitude_q()};
+				track_dir = R_nb * Vector3f{1.f, 0.f, 0.f};
+				const float tn = track_dir.norm();
+				if (!PX4_ISFINITE(tn) || tn <= FLT_EPSILON) { return false; }
+				track_dir /= tn;
+			}
+		}
+
+		float axial_limit = _last_axial_limit_cmd;
+		if (PX4_ISFINITE(guidance_speed)) {
+			axial_limit = calculate_axial_speed_accel_cmd(guidance_speed, _last_speed_target, now);
+		}
+		axial_limit = math::constrain(axial_limit, 0.f, AXIAL_ACCEL_MAX);
+		axial_limit = fminf(axial_limit, _gimbal_supervisor_axial_cap);
+		axial_limit = fminf(axial_limit, _velocity_confidence_axial_cap);
+		if (attitude_reset_guard_active(now)) { axial_limit = fminf(axial_limit, ATT_RESET_GUARD_AXIAL_CAP); }
+		_last_axial_limit_cmd = axial_limit;
+
+		Vector3f bpn_ned = _last_valid_guidance_bpn_ned * bpn_keep;
+		// Keep the normal jerk limiter state aligned with the coast command. Reacquisition therefore
+		// continues from the current lateral acceleration instead of stepping back to the stale vector.
+		_bpn_accel_ned_jerk_limited = bpn_ned;
+		_bpn_jerk_initialized = true;
+		_last_bpn_jerk_update_time = now;
+
+		Vector3f accel_sp_ned;
+		float axial_used = 0.f;
+		float bpn_scale = 1.f;
+		float predicted_thrust = 0.f;
+		allocate_guidance_acceleration(track_dir, bpn_ned, axial_limit, GUIDANCE_THRUST_LIMIT,
+			accel_sp_ned, axial_used, bpn_scale, predicted_thrust);
+
+		float speed_brake_mag = 0.f;
+		accel_sp_ned += calculate_speed_brake_accel_ned(_last_speed_target, speed_brake_mag);
+		_last_speed_brake = speed_brake_mag;
+		apply_release_altitude_floor_guard(accel_sp_ned);
+		const float active_thrust_limit = _alt_floor_active ? ALT_FLOOR_THRUST_LIMIT : GUIDANCE_THRUST_LIMIT;
+		constrain_net_accel_vertical_priority(accel_sp_ned, active_thrust_limit);
+
+		const Dcmf R_nb{current_attitude_q()};
+		const Vector3f bpn_body = R_nb.transpose() * (bpn_ned * bpn_scale);
+		_last_bpn_body = bpn_body;
+		_last_axial_used = axial_used;
+		_last_bpn_scale = bpn_scale;
+		_last_bpn_norm_used = bpn_body.norm();
+		_last_predicted_thrust = predicted_thrust_norm_from_accel(accel_sp_ned);
+		publish_accel_attitude_setpoint(accel_sp_ned, now);
+		publish_guidance_acceleration(bpn_body, false, now);
+
+		if (!_target_loss_coast_logged) {
+			PX4_WARN("TARGET LOSS coast: %.0f~%.0fms, hold speed/track and smoothly decay stale BPN",
+				(double)(TARGET_LOSS_GRACE_US * 1e-3f), (double)(TARGET_LOSS_COAST_MAX_US * 1e-3f));
+			_target_loss_coast_logged = true;
 		}
 		return true;
 	}
@@ -6811,11 +9059,11 @@ private:
 
 		apply_release_altitude_floor_guard(accel_sp_ned);
 
-		// Legacy TRANSITION：正常使用GUIDANCE_THRUST_LIMIT；高度保护时沿用legacy CLEARANCE预算。
-		// 注意：这是“最大允许推力”，不是强制输出0.95。
+		// V22.08S-speed35: TRANSITION正常使用GUIDANCE_THRUST_LIMIT；若高度底线保护介入，
+		// 使用ALT_FLOOR_THRUST_LIMIT，避免0.35 clearance budget反而限制掉高恢复。
 		const float active_thrust_limit =
 		    _alt_floor_active
-		    ? CLEARANCE_THRUST_LIMIT
+		    ? ALT_FLOOR_THRUST_LIMIT
 		    : GUIDANCE_THRUST_LIMIT;
 
 		constrain_net_accel_vertical_priority(
@@ -6910,6 +9158,15 @@ private:
 			return;
 		}
 
+		// V23.04: PROX intentionally drives closure toward zero and may briefly negative while settling.
+		// Do not misclassify that controlled stand-off transient as a target pass while range is fresh
+		// and the proximity controller is active outside the hard floor.
+		if (PROX_valid && target_range_fresh(now) && _proximity_guard_active
+		    && PX4_ISFINITE(_target_range_filtered_m) && _target_range_filtered_m > PROX_HARD_FLOOR_M) {
+			_negative_closing_start_time = 0;
+			return;
+		}
+
 		const float speed = get_guidance_speed();
 
 		if (!PX4_ISFINITE(speed) || speed < MISS_MIN_SPEED) {
@@ -6939,6 +9196,8 @@ private:
 	{
 		if (_state == GuidanceState::SAFE_HOVER) { return; }
 		reset_bpn_jerk_limiter();
+		reset_thrust_output_smoother();
+		reset_gimbal_unload_assist();
 
 		PX4_WARN("-> SAFE_HOVER: %s", reason);
 
@@ -7237,6 +9496,7 @@ private:
 		// The BPN jerk state lives in the previous estimated geometry; re-seed it from the next raw BPN sample
 		// instead of forcing the limiter to slew across an artificial coordinate discontinuity.
 		reset_bpn_jerk_limiter();
+		reset_gimbal_unload_assist();
 		if (_last_attitude_reset_angle_deg >= ATT_RESET_GUARD_TRIGGER_DEG
 		    || fabsf(delta_yaw) * 180.f / M_PI_F >= ATT_RESET_GUARD_TRIGGER_DEG) {
 			_attitude_reset_guard_until = now + ATT_RESET_GUARD_DURATION_US;
@@ -7431,8 +9691,17 @@ private:
 		const float los_rate_mag = los_dot_guidance.norm();
 		speed_target = calculate_guidance_speed_target(los_rate_mag);
 		const float guidance_speed = get_guidance_speed();
-		const float axial_scale = PX4_ISFINITE(guidance_speed) ? calculate_axial_speed_scale(guidance_speed, speed_target) : 1.f;
-		const float axial_limit = AXIAL_ACCEL_MAX * axial_scale;
+
+		// V23.04a build fix: preview/bench path is intentionally const and must not mutate the
+		// stateful axial-command filter used by the formal 50 Hz control path.  Reproduce the
+		// same V23.04 drag-feedforward + speed-error law here without updating filter state.
+		float axial_limit = AXIAL_ACCEL_MAX;
+		if (PX4_ISFINITE(guidance_speed) && PX4_ISFINITE(speed_target)) {
+			const float speed_error = speed_target - guidance_speed;
+			const float drag_ff = AXIAL_DRAG_FF_K_CMD * guidance_speed * guidance_speed;
+			const float speed_kp = speed_error >= 0.f ? AXIAL_SPEED_KP_UP : AXIAL_SPEED_KP_DOWN;
+			axial_limit = math::constrain(drag_ff + speed_kp * speed_error, 0.f, AXIAL_ACCEL_MAX);
+		}
 
 		const Vector3f bpn_guidance = calculate_bpn_body(los_guidance, los_dot_guidance, _vc_used);
 		const Vector3f los_body = guidance_to_px4_body(los_guidance);
@@ -8157,6 +10426,7 @@ private:
 		const float ekf_speed = get_ekf_speed();
 		const float guidance_speed = get_guidance_speed();
 		const float imu_speed = imu_velocity_available() ? _imu_velocity_ned.norm() : NAN;
+		const float gps_speed = gps_velocity_fresh(now) ? gps_velocity_ned().norm() : NAN;
 		const float imu_age_s = (_imu_velocity_anchor_time > 0 && now >= _imu_velocity_anchor_time)
 			? (float)(now - _imu_velocity_anchor_time) * 1e-6f : NAN;
 		const Eulerf att_euler{current_attitude_q()};
@@ -8181,7 +10451,7 @@ private:
 			? CLEARANCE_THRUST_LIMIT
 			: (_alt_floor_active ? ALT_FLOOR_THRUST_LIMIT : GUIDANCE_THRUST_LIMIT);
 
-		PX4_INFO("DBG5 H st=%u launch=%d tgt=%d fresh=%d rate=%d body=%d VC=%.2f/%.2f/%.2f VaLOS=%.2f VtLOS=%.2f v=%d src=%s guard=%d/%d a=%.2f diff=%.2f spd=%.2f EKF=%.2f IMU=%.2f age=%.2fs tgtSpd=%.1f",
+		PX4_INFO("DBG5 H st=%u launch=%d tgt=%d fresh=%d rate=%d body=%d VC=%.2f/%.2f/%.2f VaLOS=%.2f VtLOS=%.2f v=%d src=%s guard=%d/%d a=%.2f diff=%.2f spd=%.2f EKF=%.2f GPS=%.2f IMU=%.2f conf=%.2f w=%.2f/%.2f/%.2f d=%.1f/%.1f/%.1f age=%.2fs tgtSpd=%.1f",
 			 (unsigned)_state, (int)_launch_sequence_complete,
 			 (int)_los.target_valid, (int)los_fresh(now), (int)_inertial_los_rate_valid, (int)body_rate_valid(now),
 			 (double)_vc_raw, (double)_vc_filtered, (double)_vc_used,
@@ -8189,7 +10459,10 @@ private:
 			 (int)_vc_valid, guidance_velocity_source_name(),
 			 (int)_ekf_velocity_guard_active, (int)_ekf_velocity_blend_active,
 			 (double)_ekf_velocity_blend_alpha, (double)_last_ekf_imu_velocity_diff,
-			 (double)guidance_speed, (double)ekf_speed, (double)imu_speed, (double)imu_age_s, (double)_last_speed_target);
+			 (double)guidance_speed, (double)ekf_speed, (double)gps_speed, (double)imu_speed,
+			 (double)_velocity_confidence, (double)_vel_weight_ekf, (double)_vel_weight_gps, (double)_vel_weight_imu,
+			 (double)_vel_diff_ekf_gps, (double)_vel_diff_ekf_imu, (double)_vel_diff_gps_imu,
+			 (double)imu_age_s, (double)_last_speed_target);
 
 		PX4_INFO("DBG5 LOS IN=[%+.4f %+.4f %+.4f]|%.4f CTRL=[%+.4f %+.4f %+.4f] pred=%d %.0fms/%.1fdeg B=[%+.2f %+.2f %+.2f] norm=%.2f->%.2f scale=%.2f",
 			 (double)_los_dot_inertial_body(0), (double)_los_dot_inertial_body(1), (double)_los_dot_inertial_body(2),
@@ -8214,12 +10487,14 @@ private:
 			 (double)_angular_velocity.xyz[0], (double)_angular_velocity.xyz[1],
 			 (double)_vehicle_torque_setpoint.xyz[0], (double)_vehicle_torque_setpoint.xyz[1],
 			 (double)min_motor, (double)avg_motor, (double)max_motor);
-		PX4_INFO("DBG6 GIM risk=%.2f geo=%.2f dyn=%.2f ctrl=%.2f st=%u off=%.1f rate=%.1f acc=%.0f caps A=%.2f S=%.1f L=%.1f reset_guard=%d",
+		PX4_INFO("DBG6 GIM risk=%.2f geo=%.2f dyn=%.2f ctrl=%.2f st=%u off=%.1f rate=%.1f acc=%.0f caps A=%.2f S=%.1f L=%.1f unload=%.2f/%d miss=%.2f reset_guard=%d",
 			 (double)_gimbal_load, (double)_gimbal_geometry_load, (double)_gimbal_dynamic_load,
 			 (double)_gimbal_control_load, (unsigned)_gimbal_load_state, (double)_gimbal_offaxis_deg,
 			 (double)_gimbal_rate_mag_deg_s, (double)_gimbal_accel_mag_filtered_deg_s2,
 			 (double)_gimbal_supervisor_axial_cap, (double)_gimbal_supervisor_slew_cap_deg_s,
-			 (double)_gimbal_supervisor_lead_cap_deg, (int)attitude_reset_guard_active(now));
+			 (double)_gimbal_supervisor_lead_cap_deg, (double)_last_gimbal_unload_norm,
+			 (int)_gimbal_unload_active, (double)_last_gimbal_unload_miss_deg,
+			 (int)attitude_reset_guard_active(now));
 	}
 
 	// ============================================================
@@ -8261,6 +10536,11 @@ private:
 			if (_cgtd070_status_sub.update(&_cgtd070_status)) {
 				(void)update_los_from_cgtd070(_cgtd070_status, now);
 			}
+		}
+
+		// U4: independent target-range source for predictive stand-off braking.
+		if (_target_range_sub.update(&_target_range)) {
+			update_target_range_state(now);
 		}
 
 		// V22.06: update gimbal-load protection after the newest gimbal/LOS packet and observer update.
@@ -8309,10 +10589,12 @@ private:
 			monitor_ekf_resets(now, prev_velocity_valid, prev_velocity_ned, prev_lpos_rx_time);
 		}
 
+		if (_gps_position_sub.update(&_gps_position)) { _last_gps_rx_time = now; }
 		_vehicle_status_sub.update(&_vehicle_status);
 
-		// V21.11：EKF有效时锚定；EKF无效时在短时间内用IMU积分速度接管速度参考。
+		// V23.05: continuously integrate IMU first, then smoothly correct one persistent guidance-velocity state.
 		update_imu_velocity_estimator(now);
+		update_guidance_velocity_fusion(now);
 
 		// --------------------------------------------------------
 		// manual control / RC RELEASE input
@@ -8401,6 +10683,7 @@ private:
 
 		if (!is_armed && _was_armed) {
 			reset_imu_velocity_fallback();
+			reset_guidance_velocity_fusion();
 			_launch_sequence_complete = false;
 			_transition_phase = 1.f;
 			reset_rc_release_interlock();
@@ -8442,6 +10725,16 @@ private:
 
 		if (_rc_override_latched) {
 			// 这里故意不发布vehicle_attitude_setpoint；mc_att_control/Commander拥有最终控制权。
+			_last_bpn_body.zero();
+			publish_guidance_acceleration(_last_bpn_body, false, now);
+			publish_pn_guidance_diag(now);
+			return;
+		}
+
+		// V23.10: while target-loss RTL handover is active, pn_guidance remains in SAFE_HOVER until
+		// Commander actually enters RTL. update_rc_authority() above already gives RC manual mode first priority.
+		process_rtl_handover(now);
+		if (_rc_override_latched) {
 			_last_bpn_body.zero();
 			publish_guidance_acceleration(_last_bpn_body, false, now);
 			publish_pn_guidance_diag(now);
@@ -8510,7 +10803,8 @@ private:
 		monitor_target_pass(now);
 
 		// --------------------------------------------------------
-		// V21.7 LOS/target失效保护：stale立即SAFE；target/control LOS短时false给250ms宽限。
+		// V23.06 LOS/target失效保护：stale立即SAFE；target/control LOS先250ms全指令保持，
+		// BPN状态再允许至500ms的flight-path coast并平滑衰减旧BPN。
 		// --------------------------------------------------------
 		if (formal_guidance_active()) {
 			const bool control_los_ready_now =
@@ -8543,7 +10837,13 @@ private:
 					return;
 				}
 
-				enter_safe_hover(now, "target/control LOS invalid >250ms");
+				if (loss_elapsed <= TARGET_LOSS_COAST_MAX_US && coast_guidance_during_target_loss(now, loss_elapsed)) {
+					publish_pn_guidance_diag(now);
+					if (!_bench_realtime_enabled.load()) { print_debug(now); }
+					return;
+				}
+
+				begin_target_loss_rtl_handover(now, "target/control LOS invalid >500ms");
 
 			} else if (_target_loss_start_time != 0) {
 				const uint64_t paused_us = now >= _target_loss_start_time ? now - _target_loss_start_time : 0;

@@ -1,5 +1,5 @@
-# V21.12 shadow-only LOS observer A/B diagnostics.
-# Logging only; not a control input.
+# LOS observer A/B diagnostics.
+# V22.08 message version 3 keeps shadow diagnostic-only and logs unguarded formal vs guarded control rate plus anti-hunting stress.
 uint64 timestamp
 uint64 sample_time
 uint32 seq
@@ -10,9 +10,11 @@ float32 shadow_filter_alpha
 float32[2] miss_rate_formal
 float32[2] miss_rate_backward3
 float32[3] formal_rate
+float32[3] control_rate_guarded
 float32[3] shadow_rate_raw
 float32[3] shadow_rate_filt
 float32 formal_rate_mag
+float32 control_rate_guarded_mag
 float32 shadow_rate_raw_mag
 float32 shadow_rate_filt_mag
 float32 formal_shadow_rate_angle_deg
@@ -21,6 +23,12 @@ float32[3] shadow_pred_los
 float32 formal_prediction_age_ms
 float32 shadow_prediction_age_ms
 float32 formal_shadow_pred_angle_deg
+float32 los_rate_guard_accel_limit
+float32 los_rate_guard_condition
+float32 los_rate_guard_confidence
+float32 los_rate_guard_stress
+float32 los_rate_guard_raw_step
+float32 los_rate_guard_used_step
 uint16 version
 uint8 miss_rate_mode
 uint8 formal_rate_valid
@@ -28,3 +36,4 @@ uint8 shadow_rate_valid
 uint8 formal_prediction_valid
 uint8 shadow_prediction_valid
 uint8 target_valid
+uint8 los_rate_guard_active
