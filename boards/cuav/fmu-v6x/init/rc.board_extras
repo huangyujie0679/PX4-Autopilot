@@ -1,0 +1,15 @@
+if cgtd070 start -d /dev/ttyS4
+then
+    echo "[CGTD070 AUTO] cgtd070 started on /dev/ttyS4"
+
+    if pn_guidance start
+    then
+        echo "[CGTD070 AUTO] pn_guidance started"
+    else
+        echo "[CGTD070 AUTO] ERROR: pn_guidance start failed"
+    fi
+else
+    echo "[CGTD070 AUTO] ERROR: cgtd070 start failed"
+fi
+
+

@@ -1,0 +1,29 @@
+#!/bin/sh
+
+echo "[CGTD070 AUTO] rc.board_extras entered"
+
+# Only enable this custom control stack on our current airframe
+if param compare SYS_AUTOSTART 4001
+then
+    echo "[CGTD070 AUTO] SYS_AUTOSTART=4001"
+
+    if cgtd070 start -d /dev/ttyS4
+    then
+        echo "[CGTD070 AUTO] cgtd070 started on /dev/ttyS4"
+
+        mc_pos_control stop
+
+        if pn_guidance start
+        then
+            echo "[CGTD070 AUTO] pn_guidance started"
+        else
+            echo "[CGTD070 AUTO] ERROR: pn_guidance start failed, restoring mc_pos_control"
+            mc_pos_control start
+        fi
+
+    else
+        echo "[CGTD070 AUTO] ERROR: cgtd070 start failed, keep mc_pos_control running"
+    fi
+else
+    echo "[CGTD070 AUTO] SYS_AUTOSTART != 4001, skip"
+fi

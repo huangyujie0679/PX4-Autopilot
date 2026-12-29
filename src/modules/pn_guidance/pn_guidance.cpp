@@ -529,7 +529,23 @@
  *  - keep adaptive control lead unchanged: normal scheduling remains bounded below terminal authority and
  *    LOS_CONTROL_EXTRA_LEAD_TERMINAL_US stays 120ms; capture-age max remains 170ms and total prediction cap 300ms.
  */
-#define PN_GUIDANCE_BUILD_TAG "v23.14b-smooth-turn-bpn32-lat30-terminal120ms-20261122"
+/* V23.14E (2026-12-15) -- 800ms visual reacquire window before native hover handover:
+ *  - pre-AUX1 ownership: target_valid=false/stale -> mc_pos_control running; fresh target_valid+LOS in ALTCTL/POSCTL -> stop it immediately and bridge to AUX1 with a cached native attitude/thrust hold;
+ *  - after AUX1, a real target_valid/LOS loss starts one continuous 800ms reacquire timer instead of immediately starting mc_pos_control;
+ *  - 0~250ms holds the exact last valid guidance command; 250~800ms coasts on current flight path while stale lateral BPN decays smoothly to zero;
+ *  - if fresh target_valid/control LOS recovers anywhere inside 800ms, cancel the handover timer and resume visual guidance without starting mc_pos_control;
+ *  - only continuous loss >800ms starts mc_pos_control, requests native AUTO_LOITER/Hold, and permanently yields pn_guidance until DISARM;
+ *  - target loss never requests RTL. Pilot/Commander AUTO_RTL (RC Channel-10) remains higher priority and starts mc_pos_control immediately if required.
+ */
+/* V23.14F (2026-12-15) -- RC flight-mode switch absolute priority across the whole AUX2/AUX1 lifecycle:
+ *  - pre-AUX1 visual lock may stop mc_pos_control only while Commander is actually in POSCTL; any other RC-selected mode keeps/restores native mc_pos_control ownership;
+ *  - AUX1 RELEASE is accepted only from POSCTL, with visual lock valid and mc_pos_control STOP already confirmed;
+ *  - after RELEASE, any pilot/Commander nav_state change overrides visual guidance. Manual/Stabilized/Acro yields immediately; other native modes first restore mc_pos_control, then latch pn_guidance output suppression until DISARM;
+ *  - AUTO_RTL remains a dedicated highest-priority handover: Channel-10/Commander RTL immediately restores mc_pos_control and yields, without waiting for the 800ms visual reacquire window;
+ *  - a target-loss AUTO_LOITER/Hold retry is cancelled if Commander changes to any different mode before Hold is confirmed, so an automatic Hold retry cannot fight the pilot's mode switch.
+ *  - BPN/LOS/speed/thrust shaping and the V23.14E 800ms target-reacquire timing are unchanged.
+ */
+#define PN_GUIDANCE_BUILD_TAG "v23.14h-mcpos-watchdog-spam-fix-20261215"
 
 #include <px4_platform_common/module.h>
 #include <px4_platform_common/module_params.h>
@@ -537,6 +553,7 @@
 #include <px4_platform_common/defines.h>
 #include <px4_platform_common/atomic.h>
 #include <px4_platform_common/px4_work_queue/ScheduledWorkItem.hpp>
+#include <px4_platform_common/tasks.h>
 
 #include <drivers/drv_hrt.h>
 
@@ -583,9 +600,22 @@ using matrix::Eulerf;
 using matrix::Quatf;
 using matrix::Vector3f;
 
-// V23.10: module entry used only for the bounded target-loss RTL handover.
+// V23.14D: direct module entry used only for native-controller ownership handover.
 // This symbol is available because the board firmware already contains mc_pos_control.
 extern "C" int mc_pos_control_main(int argc, char *argv[]);
+
+// mc_pos_control and pn_guidance both use nav_and_controllers WorkQueue. ModuleBase::stop waits
+// for the target WorkQueue item to exit, so stop must never be called synchronously from pn_guidance::Run().
+// Run the blocking stop command in an independent PX4 task instead.
+static int pn_guidance_mc_pos_stop_worker(int argc, char *argv[])
+{
+	(void)argc;
+	(void)argv;
+	char arg0[] = "mc_pos_control";
+	char arg_stop[] = "stop";
+	char *argv_stop[] = {arg0, arg_stop, nullptr};
+	return mc_pos_control_main(2, argv_stop);
+}
 
 class PnGuidance :
 	public ModuleBase<PnGuidance>,
@@ -791,13 +821,10 @@ The module publishes vehicle_attitude_setpoint directly.
 			 _guidance_release_nav_state_valid ? "" : "invalid/",
 			 (unsigned)_guidance_release_nav_state,
 			 (unsigned)_vehicle_status.nav_state);
-		const uint64_t status_now_rtl = hrt_absolute_time();
-		const float rtl_elapsed_ms = (_rtl_handover_active && status_now_rtl >= _rtl_handover_start_time)
-			? (float)(status_now_rtl - _rtl_handover_start_time) * 1e-3f : 0.f;
-		PX4_INFO("RTL_HANDOVER active=%d mc_pos_ready=%d req=%u elapsed=%.0fms loss=%ums rtl_delay=%ums timeout=%ums",
-			 (int)_rtl_handover_active, (int)_rtl_mc_pos_ready, (unsigned)_rtl_request_count,
-			 (double)rtl_elapsed_ms, (unsigned)(TARGET_LOSS_COAST_MAX_US / 1000ULL),
-			 (unsigned)(RTL_REQUEST_DELAY_US / 1000ULL), (unsigned)(RTL_ACCEPT_TIMEOUT_US / 1000ULL));
+		PX4_INFO("NATIVE_CTRL hover=%d hover_mode_pending=%d rtl_ready=%d prelock_stopped=%d stop_pending=%d running=%d",
+			 (int)_target_loss_hover_handover_active, (int)_target_loss_hover_mode_pending, (int)_rtl_mc_pos_ready,
+			 (int)_pre_release_mc_pos_stopped_for_visual_lock, (int)_pre_release_mc_pos_stop_pending,
+			 (int)_pre_release_mc_pos_running_confirmed);
 		PX4_INFO("BPN TUNE lateral: PN_N=%.2f BPN_MAX=%.2f m/s^2 flight_gain=%.2f",
 			 (double)PN_N, (double)BPN_ACCEL_MAX, (double)FLIGHT_COMMISSIONING_GAIN);
 		PX4_INFO("BPN TUNE axial: AXIAL_MAX=%.2f degraded_no_vel=%.2f m/s^2 taper=%.2f m/s speed=%.1f/%.1f/%.1f/%.1f hard=%.1f",
@@ -1151,16 +1178,16 @@ private:
 
 	static constexpr float LOS_MISS_EST_LIMIT_RAD = 0.34906585f; // +/-20 deg
 	static constexpr uint64_t LOS_REACQUIRE_GRACE_US = 250000ULL; // V23.06: observer/history rebuild may use up to 250ms after a short visual interruption
-	static constexpr uint64_t TARGET_LOSS_GRACE_US = 250000ULL; // V23.06: full last-command hold only for the first 250ms
-	static constexpr uint64_t TARGET_LOSS_COAST_MAX_US = 500000ULL; // V23.06: BPN-only reacquire coast window; never hold stale lateral PN for the full 500ms
+	static constexpr uint64_t TARGET_LOSS_GRACE_US = 250000ULL; // exact last-command hold for the first 250ms
+	static constexpr uint64_t TARGET_LOSS_COAST_MAX_US = 500000ULL; // observer/control-LOS-only degradation keeps the original 500ms bound
+	static constexpr uint64_t TARGET_VALID_LOSS_HOVER_DELAY_US = 800000ULL; // V23.14E: continuous real visual loss before native mc_pos_control/Hold takeover
+	static constexpr uint64_t PRE_RELEASE_NATIVE_ATT_SP_MAX_AGE_US = 250000ULL; // V23.14G: require a fresh native attitude/thrust snapshot before airborne mc_pos_control STOP
 
-	// V23.10: bounded native-RTL handover after a continuous 500ms target loss.
-	static constexpr bool TARGET_LOSS_RTL_ENABLE = true;
-	static constexpr uint64_t RTL_REQUEST_DELAY_US = 100000ULL;   // stay in pn_guidance SAFE_HOVER for 100ms before first RTL request
-	static constexpr uint64_t RTL_REQUEST_RETRY_US = 250000ULL;   // no high-rate command spam while waiting for AUTO_RTL
-	static constexpr uint64_t RTL_ACCEPT_TIMEOUT_US = 1200000ULL; // if Commander never enters RTL, remain SAFE_HOVER
-	static constexpr uint64_t RTL_MC_POS_START_RETRY_US = 200000ULL; // after AUTO_RTL, retry module start while pn_guidance still holds attitude
-	static constexpr uint8_t RTL_MAX_REQUESTS = 4;
+	// V23.14E native-controller ownership. Target loss is never allowed to request RTL.
+	static constexpr uint64_t MC_POS_CONTROL_RETRY_US = 200000ULL;
+	static constexpr uint64_t NATIVE_HOVER_REQUEST_RETRY_US = 250000ULL;
+	static constexpr uint8_t NATIVE_HOVER_MAX_REQUESTS = 4;
+	static constexpr uint64_t RTL_MC_POS_START_RETRY_US = 200000ULL; // pilot AUTO_RTL watchdog only
 	static constexpr uint64_t LOS_ATTITUDE_SYNC_MAX_US = 40000; // 最多用body rate补偿+/-40ms姿态/LOS采样时差
 	// V21.12: poly6降低IMG微分噪声后，将image+gimbal+body融合后的最终低通缩短为10ms。
 	static constexpr float INERTIAL_LOS_RATE_LPF_TAU = 0.010f;
@@ -1847,6 +1874,7 @@ private:
 	uORB::Subscription _vehicle_rates_setpoint_sub{ORB_ID(vehicle_rates_setpoint)};
 	uORB::Subscription _actuator_motors_sub{ORB_ID(actuator_motors)};
 	uORB::Subscription _vehicle_control_mode_sub{ORB_ID(vehicle_control_mode)};
+	uORB::Subscription _vehicle_attitude_setpoint_sub{ORB_ID(vehicle_attitude_setpoint)}; // V23.14G: snapshot native pre-AUX1 hold before stopping mc_pos_control
 	uORB::Subscription _vehicle_torque_setpoint_sub{ORB_ID(vehicle_torque_setpoint)};
 	uORB::Subscription _vehicle_thrust_setpoint_sub{ORB_ID(vehicle_thrust_setpoint)};
 	uORB::Subscription _truth_los_sub{ORB_ID(debug_vect)};
@@ -2137,20 +2165,34 @@ private:
 	uint64_t _last_control_mode_rx_time{0};
 	uint64_t _last_torque_setpoint_rx_time{0};
 
-	// V21.4 RC绝对优先级仲裁：一旦正式制导后发生飞行模式接管，锁存到本次DISARM。
+	// V23.14F RC飞行模式绝对优先级仲裁：一旦正式制导后发生飞行模式接管，锁存到本次DISARM。
 	bool _rc_override_latched{false};
 	bool _guidance_release_nav_state_valid{false};
 	uint8_t _guidance_release_nav_state{0};
 	uint64_t _last_rc_override_warn_time{0};
 	uint64_t _last_thrust_setpoint_rx_time{0};
 
-	// V23.10 target-loss -> mc_pos_control restart -> PX4 RTL handover state.
-	bool _rtl_handover_active{false};
+	// V23.14D native-controller ownership state.
 	bool _rtl_mc_pos_ready{false};
-	uint64_t _rtl_handover_start_time{0};
-	uint64_t _rtl_last_request_time{0};
 	uint64_t _rtl_last_mc_pos_start_attempt_time{0};
-	uint8_t _rtl_request_count{0};
+	bool _pre_release_mc_pos_stopped_for_visual_lock{false};
+	bool _pre_release_mc_pos_stop_pending{false};
+	bool _pre_release_mc_pos_running_confirmed{false};
+	uint64_t _pre_release_mc_pos_last_attempt_time{0};
+	// V23.14G: native Altitude/POSCTL setpoint snapshot used only during AUX2-lock -> AUX1 waiting.
+	bool _pre_release_visual_hold_valid{false};
+	Quatf _pre_release_visual_hold_q{1.f, 0.f, 0.f, 0.f};
+	float _pre_release_visual_hold_thrust{HOVER_THRUST};
+	uint64_t _pre_release_visual_hold_sample_time{0};
+	uint64_t _pre_release_visual_hold_warn_time{0};
+	bool _target_loss_hover_handover_active{false};
+	uint64_t _target_loss_hover_last_start_attempt_time{0};
+	bool _target_loss_hover_mode_pending{false};
+	uint64_t _target_loss_hover_last_mode_request_time{0};
+	uint8_t _target_loss_hover_mode_request_count{0};
+	bool _target_loss_hover_origin_nav_state_valid{false};
+	uint8_t _target_loss_hover_origin_nav_state{0};
+	uint64_t _rc_mode_mc_pos_last_start_attempt_time{0};
 
 	// RC RELEASE互锁状态全部由Run()工作队列维护。
 	// low_seen：ARM进入WAIT_RELEASE以后是否已经确认过一次安全低位。
@@ -2788,14 +2830,99 @@ private:
 		       || _state == GuidanceState::TRANSITION;
 	}
 
-	void reset_rtl_handover()
+	bool pre_release_visual_takeover_mode_active(const uint64_t now) const
 	{
-		_rtl_handover_active = false;
+		if (SIMULATION_MODE) { return true; }
+
+		// V23.14G: the real aircraft takes off in Altitude mode. AUX2 visual lock is therefore
+		// allowed to stage the visual controller from either ALTCTL or POSCTL. Manual/Stabilized/
+		// Acro and all other Commander modes remain pilot-owned and may not be overridden by AUX2.
+		if (rc_manual_attitude_owner_active(now)) { return false; }
+
+		return _vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_ALTCTL
+		       || _vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_POSCTL;
+	}
+
+	bool pre_release_native_mc_pos_owner_active(const uint64_t now) const
+	{
+		if (SIMULATION_MODE || !armed() || _rig_stage.load() != 0u
+		    || _guidance_release_nav_state_valid || formal_guidance_active() || _rc_override_latched) {
+			return false;
+		}
+
+		// Until the asynchronous STOP has actually completed, native mc_pos_control remains the
+		// sole attitude-setpoint owner. Once STOP is confirmed, pn_guidance owns only the cached
+		// pre-release hold until AUX1 or until native control is restored.
+		if (_pre_release_mc_pos_stop_pending) { return true; }
+
+		if (_pre_release_mc_pos_stopped_for_visual_lock && _pre_release_visual_hold_valid) {
+			return false;
+		}
+
+		return true;
+	}
+
+	void update_pre_release_native_setpoint_cache(const uint64_t now)
+	{
+		// Never learn from our own pre-release hold or formal guidance publication. This cache is
+		// intentionally sampled only while native mc_pos_control still owns vehicle_attitude_setpoint.
+		if (SIMULATION_MODE || !armed() || _rig_stage.load() != 0u
+		    || _guidance_release_nav_state_valid || formal_guidance_active()
+		    || _rc_override_latched || _pre_release_mc_pos_stop_pending
+		    || _pre_release_mc_pos_stopped_for_visual_lock) {
+			return;
+		}
+
+		vehicle_attitude_setpoint_s sp{};
+		if (!_vehicle_attitude_setpoint_sub.update(&sp)) { return; }
+
+		bool q_finite = true;
+		for (int i = 0; i < 4; ++i) {
+			q_finite = q_finite && PX4_ISFINITE(sp.q_d[i]);
+		}
+
+		const float thrust = -sp.thrust_body[2];
+		if (!q_finite || !PX4_ISFINITE(thrust) || thrust <= 0.f || thrust > MAX_THRUST + 0.05f) {
+			return;
+		}
+
+		Quatf q{sp.q_d};
+		q.normalize();
+		_pre_release_visual_hold_q = q;
+		_pre_release_visual_hold_thrust = math::constrain(thrust, 0.f, MAX_THRUST);
+		_pre_release_visual_hold_sample_time = sp.timestamp > 0 ? sp.timestamp : now;
+		_pre_release_visual_hold_valid = true;
+	}
+
+	bool pre_release_native_setpoint_fresh(const uint64_t now) const
+	{
+		return _pre_release_visual_hold_valid
+		       && _pre_release_visual_hold_sample_time > 0
+		       && now >= _pre_release_visual_hold_sample_time
+		       && now - _pre_release_visual_hold_sample_time <= PRE_RELEASE_NATIVE_ATT_SP_MAX_AGE_US;
+	}
+
+	void publish_pre_release_wait_setpoint(const uint64_t now)
+	{
+		if (!SIMULATION_MODE && armed()
+		    && _pre_release_mc_pos_stopped_for_visual_lock
+		    && _pre_release_visual_hold_valid) {
+			publish_direct_attitude(_pre_release_visual_hold_q, _pre_release_visual_hold_thrust, now);
+			return;
+		}
+
+		// Legacy rack/SITL waiting behavior remains unchanged whenever native mc_pos_control owns
+		// the aircraft or no airborne visual takeover has been completed.
+		publish_direct_attitude(_hold_q, WAIT_RELEASE_THRUST, now);
+	}
+
+	void reset_native_handover_state()
+	{
 		_rtl_mc_pos_ready = false;
-		_rtl_handover_start_time = 0;
-		_rtl_last_request_time = 0;
 		_rtl_last_mc_pos_start_attempt_time = 0;
-		_rtl_request_count = 0;
+		_target_loss_hover_handover_active = false;
+		_target_loss_hover_last_start_attempt_time = 0;
+		_rc_mode_mc_pos_last_start_attempt_time = 0;
 	}
 
 	void reset_rc_override_latch()
@@ -2804,13 +2931,13 @@ private:
 		_guidance_release_nav_state_valid = false;
 		_guidance_release_nav_state = 0;
 		_last_rc_override_warn_time = 0;
-		reset_rtl_handover();
+		reset_native_handover_state();
 	}
 
 	void latch_rc_override(const uint64_t now, const char *reason)
 	{
 		// V23.10 hard arbitration rule: after any ownership change, no delayed RTL retry may fire.
-		reset_rtl_handover();
+		reset_native_handover_state();
 		if (!_rc_override_latched) {
 			_rc_override_latched = true;
 			PX4_WARN("CONTROL OVERRIDE LATCHED: %s; pn_guidance yields attitude setpoint until DISARM", reason);
@@ -2825,31 +2952,47 @@ private:
 			return;
 		}
 
-		// RELEASE以后始终监视控制所有权；RC人工姿态/Acro永远优先于BPN与自动RTL。
+		// RELEASE以后始终监视控制所有权；RC飞行模式拨杆永远优先于视觉导引。
 		if (_rc_override_latched || !_guidance_release_nav_state_valid) {
 			return;
 		}
 
+		// Manual/Stabilized/Acro directly owns attitude/rates and does not require mc_pos_control.
 		if (rc_manual_attitude_owner_active(now)) {
 			latch_rc_override(now, "Manual/Stabilized/Acro RC mode");
 			return;
 		}
 
-		// Our own RTL request was accepted. Do NOT yield yet: mc_pos_control is intentionally still stopped.
-		// process_rtl_handover() will synchronously start it first, then latch ownership transfer.
-		if (_rtl_handover_active
-		    && _vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_RTL) {
+		// AUTO_RTL is pilot/Commander-owned. The dedicated Channel-10 watchdog restores
+		// mc_pos_control first, then pn_guidance yields; never wait for the 800ms visual timer.
+		if (_vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_RTL) {
 			return;
 		}
 
-		// Any other Commander nav_state change after RELEASE is also an ownership change.
-		if (_guidance_release_nav_state_valid
-		    && _vehicle_status.nav_state != _guidance_release_nav_state) {
-			latch_rc_override(now, "vehicle nav_state changed after RELEASE");
+		// Any other Commander nav_state change after RELEASE is an explicit ownership change.
+		// For Position/Altitude/Loiter/Mission/offboard-position style native modes, restore
+		// mc_pos_control before suppressing pn_guidance so we never repeat the stale-setpoint drift
+		// seen when a mode switch succeeded but mc_pos_control was still stopped.
+		if (_vehicle_status.nav_state != _guidance_release_nav_state) {
+			const bool start_due = (_rc_mode_mc_pos_last_start_attempt_time == 0)
+				|| (now >= _rc_mode_mc_pos_last_start_attempt_time
+				    && now - _rc_mode_mc_pos_last_start_attempt_time >= MC_POS_CONTROL_RETRY_US);
+
+			if (!start_due) { return; }
+			_rc_mode_mc_pos_last_start_attempt_time = now;
+
+			if (ensure_mc_pos_control_running("RC flight-mode switch")) {
+				_pre_release_mc_pos_stop_pending = false;
+				_pre_release_mc_pos_stopped_for_visual_lock = false;
+				_pre_release_mc_pos_running_confirmed = true;
+				latch_rc_override(now, "RC/Commander flight mode changed after RELEASE");
+			} else {
+				PX4_ERR("RC mode switch detected but mc_pos_control is not ready; pn_guidance keeps temporary control and retries");
+			}
 		}
 	}
 
-	bool start_mc_pos_control_for_rtl()
+	bool ensure_mc_pos_control_running(const char *context)
 	{
 		char arg0[] = "mc_pos_control";
 		char arg_start[] = "start";
@@ -2857,7 +3000,7 @@ private:
 		const int start_ret = mc_pos_control_main(2, argv_start);
 
 		if (start_ret == PX4_OK) {
-			PX4_WARN("RTL handover: mc_pos_control start OK");
+			PX4_WARN("%s: mc_pos_control start OK", context);
 			return true;
 		}
 
@@ -2868,114 +3011,326 @@ private:
 		const int status_ret = mc_pos_control_main(2, argv_status);
 
 		if (status_ret == PX4_OK) {
-			PX4_WARN("RTL handover: mc_pos_control already running");
+			PX4_INFO("%s: mc_pos_control already running", context);
 			return true;
 		}
 
-		PX4_ERR("RTL handover: mc_pos_control start failed ret=%d status=%d; keep SAFE_HOVER",
-			 start_ret, status_ret);
+		PX4_ERR("%s: mc_pos_control start failed ret=%d status=%d", context, start_ret, status_ret);
 		return false;
 	}
 
-	void publish_rtl_request(const uint64_t now)
+	bool mc_pos_control_is_running(const char *context)
 	{
+		char arg0_status[] = "mc_pos_control";
+		char arg_status[] = "status";
+		char *argv_status[] = {arg0_status, arg_status, nullptr};
+		const int status_ret = mc_pos_control_main(2, argv_status);
+		if (status_ret == PX4_OK) { return true; }
+		PX4_INFO("%s: mc_pos_control confirmed stopped", context);
+		return false;
+	}
+
+	bool request_mc_pos_control_stop_async(const char *context)
+	{
+		if (!mc_pos_control_is_running(context)) { return true; }
+
+		const int task_id = px4_task_spawn_cmd(
+			"pn_mcpos_stop",
+			SCHED_DEFAULT,
+			SCHED_PRIORITY_DEFAULT,
+			2048,
+			(px4_main_t)&pn_guidance_mc_pos_stop_worker,
+			nullptr);
+
+		if (task_id < 0) {
+			PX4_ERR("%s: failed to spawn async mc_pos_control stop worker", context);
+			return false;
+		}
+
+		PX4_WARN("%s: async mc_pos_control stop requested task=%d", context, task_id);
+		return false; // stop is pending; caller must confirm status on a later Run() cycle
+	}
+
+	void publish_native_hover_request(const uint64_t now)
+	{
+		// MAV_CMD_DO_REPOSITION with CHANGE_MODE bit and NaN coordinates makes Commander enter
+		// AUTO_LOITER/Hold while Navigator chooses the current vehicle position as the hold point.
 		vehicle_command_s cmd{};
 		cmd.timestamp = now;
 		cmd.param1 = NAN;
-		cmd.param2 = NAN;
+		cmd.param2 = 1.f; // CHANGE_MODE bit
 		cmd.param3 = NAN;
 		cmd.param4 = NAN;
 		cmd.param5 = NAN;
 		cmd.param6 = NAN;
 		cmd.param7 = NAN;
-		cmd.command = vehicle_command_s::VEHICLE_CMD_NAV_RETURN_TO_LAUNCH;
+		cmd.command = vehicle_command_s::VEHICLE_CMD_DO_REPOSITION;
 		cmd.target_system = 1;
 		cmd.target_component = 1;
 		cmd.source_system = 1;
 		cmd.source_component = 1;
-		cmd.confirmation = _rtl_request_count;
+		cmd.confirmation = _target_loss_hover_mode_request_count;
 		cmd.from_external = false;
 		_vehicle_command_pub.publish(cmd);
-
-		_rtl_last_request_time = now;
-		if (_rtl_request_count < UINT8_MAX) { ++_rtl_request_count; }
-		PX4_WARN("RTL handover: request RTL #%u", (unsigned)_rtl_request_count);
+		_target_loss_hover_last_mode_request_time = now;
+		if (_target_loss_hover_mode_request_count < UINT8_MAX) { ++_target_loss_hover_mode_request_count; }
+		PX4_WARN("TARGET LOSS: request native AUTO_LOITER/Hold #%u", (unsigned)_target_loss_hover_mode_request_count);
 	}
 
-	void begin_target_loss_rtl_handover(const uint64_t now, const char *reason)
+	void arm_native_hover_mode_request(const uint64_t now)
 	{
-		// Keep pn_guidance in its existing safe braking controller until Commander actually enters RTL.
-		reset_rtl_handover();
-		enter_safe_hover(now, reason);
-
-		if (!TARGET_LOSS_RTL_ENABLE || !armed()) { return; }
-
-		_rtl_handover_active = true;
-		_rtl_handover_start_time = now;
-		_rtl_mc_pos_ready = false;
-
-		PX4_WARN("RTL handover armed: keep mc_pos_control STOPPED, hold SAFE_HOVER %ums, then request PX4 RTL; RC manual takeover remains highest priority",
-			 (unsigned)(RTL_REQUEST_DELAY_US / 1000ULL));
+		_target_loss_hover_mode_pending = true;
+		_target_loss_hover_last_mode_request_time = 0;
+		_target_loss_hover_mode_request_count = 0;
+		_target_loss_hover_origin_nav_state = _vehicle_status.nav_state;
+		_target_loss_hover_origin_nav_state_valid = true;
+		publish_native_hover_request(now);
 	}
 
-	void process_rtl_handover(const uint64_t now)
+	void process_native_hover_mode_request(const uint64_t now)
 	{
-		if (!_rtl_handover_active) { return; }
-
+		if (!_target_loss_hover_mode_pending) { return; }
 		if (!armed()) {
-			reset_rtl_handover();
+			_target_loss_hover_mode_pending = false;
 			return;
 		}
 
-		// Redundant hard guard: never start mc_pos_control or publish/retry RTL after pilot takeover.
-		if (_rc_override_latched || rc_manual_attitude_owner_active(now)) {
-			if (!_rc_override_latched && rc_manual_attitude_owner_active(now)) {
-				latch_rc_override(now, "Manual/Stabilized/Acro RC mode during RTL handover");
-			}
+		if (_vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_LOITER) {
+			PX4_WARN("TARGET LOSS: native AUTO_LOITER/Hold confirmed");
+			_target_loss_hover_mode_pending = false;
+			_target_loss_hover_origin_nav_state_valid = false;
 			return;
 		}
 
-		const uint64_t elapsed = now >= _rtl_handover_start_time ? now - _rtl_handover_start_time : 0;
-
-		// IMPORTANT for this aircraft: mc_pos_control was deliberately stopped before AUX1 because otherwise it competes
-		// with pn_guidance. Therefore keep it stopped until Commander itself has switched nav_state to AUTO_RTL.
-		if (_vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_RTL) {
-			const bool start_due = (_rtl_last_mc_pos_start_attempt_time == 0)
-				|| (now >= _rtl_last_mc_pos_start_attempt_time
-				    && now - _rtl_last_mc_pos_start_attempt_time >= RTL_MC_POS_START_RETRY_US);
-
-			if (start_due && !_rtl_mc_pos_ready) {
-				_rtl_last_mc_pos_start_attempt_time = now;
-				_rtl_mc_pos_ready = start_mc_pos_control_for_rtl();
-			}
-
-			if (_rtl_mc_pos_ready) {
-				// start() returned only after mc_pos_control init succeeded. Yield pn_guidance immediately afterwards.
-				latch_rc_override(now, "AUTO RTL confirmed and mc_pos_control ready; yield to PX4 Navigator/position controller");
-			} else if (_rtl_last_mc_pos_start_attempt_time == now) {
-				PX4_ERR("RTL nav_state active but mc_pos_control is not ready; pn_guidance keeps SAFE_HOVER and will retry start");
-			}
-
+		// V23.14F: any pilot/Commander mode selection outranks the automatic Hold retry.
+		// AUTO_RTL and manual modes are explicit fast paths; any other nav_state different from
+		// the one present when Hold was requested is also treated as a pilot/Commander override.
+		const bool commander_mode_changed = _target_loss_hover_origin_nav_state_valid
+			&& _vehicle_status.nav_state != _target_loss_hover_origin_nav_state;
+		if (_vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_RTL
+		    || rc_manual_attitude_owner_active(now)
+		    || commander_mode_changed) {
+			PX4_WARN("TARGET LOSS: cancel AUTO_LOITER/Hold retry because RC/Commander selected nav_state=%u",
+				 (unsigned)_vehicle_status.nav_state);
+			_target_loss_hover_mode_pending = false;
+			_target_loss_hover_origin_nav_state_valid = false;
 			return;
 		}
 
-		// Commander has not entered RTL yet. Keep pn_guidance SAFE_HOVER; never start mc_pos_control in this phase.
-		if (elapsed > RTL_ACCEPT_TIMEOUT_US) {
-			PX4_ERR("RTL request timeout after %.0fms; cancel requests, keep mc_pos_control stopped, remain SAFE_HOVER",
-				 (double)elapsed * 1e-3);
-			reset_rtl_handover();
-			return;
-		}
-
-		if (elapsed < RTL_REQUEST_DELAY_US) { return; }
-
-		const bool retry_due = (_rtl_last_request_time == 0)
-			|| (now >= _rtl_last_request_time && now - _rtl_last_request_time >= RTL_REQUEST_RETRY_US);
-
-		if (retry_due && _rtl_request_count < RTL_MAX_REQUESTS) {
-			publish_rtl_request(now);
+		const bool retry_due = (_target_loss_hover_last_mode_request_time == 0)
+			|| (now >= _target_loss_hover_last_mode_request_time
+			    && now - _target_loss_hover_last_mode_request_time >= NATIVE_HOVER_REQUEST_RETRY_US);
+		if (retry_due && _target_loss_hover_mode_request_count < NATIVE_HOVER_MAX_REQUESTS) {
+			publish_native_hover_request(now);
+		} else if (retry_due && _target_loss_hover_mode_request_count >= NATIVE_HOVER_MAX_REQUESTS) {
+			PX4_ERR("TARGET LOSS: AUTO_LOITER/Hold not confirmed after %u requests; native controller remains owner",
+				 (unsigned)_target_loss_hover_mode_request_count);
+			_target_loss_hover_mode_pending = false;
+			_target_loss_hover_origin_nav_state_valid = false;
 		}
 	}
+
+	void process_pre_release_mc_pos_lifecycle(const uint64_t now)
+	{
+		if (_guidance_release_nav_state_valid || _rc_override_latched || formal_guidance_active()
+		    || _rig_stage.load() != 0u
+		    || _vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_RTL) { return; }
+
+		const bool target_locked = los_fresh(now) && _los.target_valid && attitude_valid();
+		const bool visual_takeover_allowed = pre_release_visual_takeover_mode_active(now);
+		const bool rc_mode_restore_urgent = _pre_release_mc_pos_stopped_for_visual_lock
+			&& !visual_takeover_allowed;
+		const bool retry_due = rc_mode_restore_urgent
+			|| (_pre_release_mc_pos_last_attempt_time == 0)
+			|| (now >= _pre_release_mc_pos_last_attempt_time
+			    && now - _pre_release_mc_pos_last_attempt_time >= MC_POS_CONTROL_RETRY_US);
+
+		// V23.14G: AUX2 lock while airborne in ALTCTL/POSCTL immediately stages visual ownership.
+		// The native attitude/thrust setpoint must be fresh before STOP so the WAIT_RELEASE interval
+		// never falls back to the historical zero-thrust rack setpoint.
+		if (armed() && target_locked && visual_takeover_allowed) {
+			if (_pre_release_mc_pos_stopped_for_visual_lock) { return; }
+			if (!retry_due) { return; }
+
+			if (!pre_release_native_setpoint_fresh(now)) {
+				if (now - _pre_release_visual_hold_warn_time > 1000000ULL) {
+					_pre_release_visual_hold_warn_time = now;
+					PX4_WARN("visual target locked but native attitude/thrust snapshot is not fresh; keep mc_pos_control Running");
+				}
+				return;
+			}
+
+			_pre_release_mc_pos_last_attempt_time = now;
+			if (_pre_release_mc_pos_stop_pending) {
+				if (!mc_pos_control_is_running("visual-lock stop confirmation")) {
+					_pre_release_mc_pos_stop_pending = false;
+					_pre_release_mc_pos_stopped_for_visual_lock = true;
+					_pre_release_mc_pos_running_confirmed = false;
+					_hold_q = _pre_release_visual_hold_q;
+					PX4_WARN("AUX2 visual lock: mc_pos_control STOP confirmed; cached airborne hold active, AUX1 may RELEASE");
+					return;
+				}
+				// Stop worker should finish after this WorkQueue yields. Retry only at the bounded interval.
+				_pre_release_mc_pos_stop_pending = false;
+			}
+
+			if (!request_mc_pos_control_stop_async("AUX2 visual lock")) {
+				_pre_release_mc_pos_stop_pending = true;
+				_pre_release_mc_pos_running_confirmed = false;
+			} else {
+				_pre_release_mc_pos_stopped_for_visual_lock = true;
+				_pre_release_mc_pos_running_confirmed = false;
+				_hold_q = _pre_release_visual_hold_q;
+				PX4_WARN("AUX2 visual lock: mc_pos_control already stopped; cached airborne hold active");
+			}
+			return;
+		}
+
+		// Before AUX1, loss of target/LOS or any non-staging RC mode restores native ownership.
+		// Keep publishing the cached hold while start is being attempted; clear the hold only after
+		// mc_pos_control is confirmed Running, avoiding a stale/zero-setpoint gap.
+		if (_pre_release_mc_pos_stop_pending) {
+			if (!retry_due) { return; }
+			_pre_release_mc_pos_last_attempt_time = now;
+			if (mc_pos_control_is_running("pre-AUX1 visual lock lost/mode changed while stop pending")) { return; }
+			_pre_release_mc_pos_stop_pending = false;
+			_pre_release_mc_pos_stopped_for_visual_lock = true;
+		}
+
+		if ((!_pre_release_mc_pos_running_confirmed || _pre_release_mc_pos_stopped_for_visual_lock) && retry_due) {
+			_pre_release_mc_pos_last_attempt_time = now;
+			if (ensure_mc_pos_control_running("pre-AUX1 native control restore")) {
+				_pre_release_mc_pos_stopped_for_visual_lock = false;
+				_pre_release_mc_pos_running_confirmed = true;
+				_pre_release_visual_hold_valid = false;
+				_pre_release_visual_hold_sample_time = 0;
+				PX4_INFO("pre-AUX1 native control restored: mc_pos_control Running");
+			}
+		}
+	}
+
+	void begin_target_loss_hover_handover(const uint64_t now, const char *reason)
+	{
+		if (_target_loss_hover_handover_active || _rc_override_latched) { return; }
+		enter_safe_hover(now, reason);
+		_target_loss_hover_handover_active = true;
+		_target_loss_hover_last_start_attempt_time = now;
+
+		if (!position_valid() || !velocity_valid()) {
+			PX4_ERR("TARGET LOSS: local position/velocity invalid; cannot hand over to native hover yet, keep pn_guidance SAFE_HOVER");
+			return;
+		}
+
+		if (ensure_mc_pos_control_running("target-loss native hover")) {
+			_pre_release_mc_pos_stop_pending = false;
+			_pre_release_mc_pos_stopped_for_visual_lock = false;
+			_pre_release_mc_pos_running_confirmed = true;
+			_target_loss_hover_handover_active = false;
+			arm_native_hover_mode_request(now);
+			PX4_WARN("TARGET LOSS: mc_pos_control ready; pn_guidance yields immediately, native Hold request active");
+			latch_rc_override(now, "target lost; native mc_pos_control/Hold owns control");
+		} else {
+			PX4_ERR("TARGET LOSS: mc_pos_control restart failed; pn_guidance SAFE_HOVER remains active");
+		}
+	}
+
+	void process_target_loss_hover_handover(const uint64_t now)
+	{
+		if (!_target_loss_hover_handover_active || !armed() || _rc_override_latched) { return; }
+
+		if (_vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_RTL) {
+			_target_loss_hover_handover_active = false;
+			return;
+		}
+
+		if (rc_manual_attitude_owner_active(now)) {
+			_target_loss_hover_handover_active = false;
+			latch_rc_override(now, "pilot manual takeover during target-loss hover handover");
+			return;
+		}
+
+		if (!position_valid() || !velocity_valid()) { return; }
+
+		const bool retry_due = (_target_loss_hover_last_start_attempt_time == 0)
+			|| (now >= _target_loss_hover_last_start_attempt_time
+			    && now - _target_loss_hover_last_start_attempt_time >= MC_POS_CONTROL_RETRY_US);
+		if (!retry_due) { return; }
+
+		_target_loss_hover_last_start_attempt_time = now;
+		if (ensure_mc_pos_control_running("target-loss native hover retry")) {
+			_pre_release_mc_pos_stop_pending = false;
+			_pre_release_mc_pos_stopped_for_visual_lock = false;
+			_pre_release_mc_pos_running_confirmed = true;
+			_target_loss_hover_handover_active = false;
+			arm_native_hover_mode_request(now);
+			latch_rc_override(now, "target lost; native mc_pos_control/Hold owns control");
+		}
+	}
+
+	void process_auto_rtl_mc_pos_watchdog(const uint64_t now)
+	{
+		// V23.14E: AUTO_RTL may only come from Commander/RC Channel-10. pn_guidance never requests RTL.
+		// Restore mc_pos_control if visual lock had stopped it, then yield to native PX4 RTL.
+		if (!armed() || _rig_stage.load() != 0u
+		    || _vehicle_status.nav_state != vehicle_status_s::NAVIGATION_STATE_AUTO_RTL
+		    || _rc_override_latched) {
+			return;
+		}
+
+		const bool start_due = (_rtl_last_mc_pos_start_attempt_time == 0)
+			|| (now >= _rtl_last_mc_pos_start_attempt_time
+			    && now - _rtl_last_mc_pos_start_attempt_time >= RTL_MC_POS_START_RETRY_US);
+
+		if (!start_due) { return; }
+
+		_rtl_last_mc_pos_start_attempt_time = now;
+		_rtl_mc_pos_ready = ensure_mc_pos_control_running("AUTO RTL watchdog");
+
+		if (_rtl_mc_pos_ready) {
+			_pre_release_mc_pos_stop_pending = false;
+			_pre_release_mc_pos_stopped_for_visual_lock = false;
+			_pre_release_mc_pos_running_confirmed = true;
+			PX4_WARN("AUTO RTL watchdog: mc_pos_control ready; pn_guidance yields attitude publisher until DISARM");
+			// From this point native Navigator/FlightModeManager/mc_pos_control owns the aircraft.
+			// pn_guidance has no automatic RTL publisher in V23.14D.
+			latch_rc_override(now, "AUTO RTL active and mc_pos_control ready; yield to native PX4 RTL");
+		} else {
+			PX4_ERR("AUTO RTL watchdog: mc_pos_control not ready; keep pn_guidance ownership and retry in %ums",
+				 (unsigned)(RTL_MC_POS_START_RETRY_US / 1000ULL));
+		}
+	}
+
+	void process_latched_native_mode_mc_pos_watchdog(const uint64_t now)
+	{
+		// V23.14H: once native mc_pos_control has been positively confirmed Running, do not keep
+		// issuing the module CLI "start/status" pair every MC_POS_CONTROL_RETRY_US. pn_guidance is
+		// already latched out until DISARM, and none of its post-latch paths intentionally stops
+		// mc_pos_control. This removes the ~5 Hz "Task already running" log/CLI spam while preserving
+		// bounded retries whenever native control has NOT yet been confirmed ready.
+		if (!armed() || _rig_stage.load() != 0u || !_rc_override_latched) { return; }
+		if (rc_manual_attitude_owner_active(now)) { return; }
+
+		// Successful AUTO_RTL, target-loss Hold, or RC native-mode handover sets this flag true.
+		// AUX2 visual takeover and DISARM explicitly clear it, so a genuine future restore still
+		// enters the retry path below.
+		if (_pre_release_mc_pos_running_confirmed) { return; }
+
+		const bool start_due = (_rc_mode_mc_pos_last_start_attempt_time == 0)
+			|| (now >= _rc_mode_mc_pos_last_start_attempt_time
+			    && now - _rc_mode_mc_pos_last_start_attempt_time >= MC_POS_CONTROL_RETRY_US);
+		if (!start_due) { return; }
+
+		_rc_mode_mc_pos_last_start_attempt_time = now;
+		if (ensure_mc_pos_control_running("latched RC/native mode watchdog")) {
+			_pre_release_mc_pos_stop_pending = false;
+			_pre_release_mc_pos_stopped_for_visual_lock = false;
+			_pre_release_mc_pos_running_confirmed = true;
+			PX4_INFO("latched native watchdog: mc_pos_control Running confirmed; periodic start/status checks disabled until DISARM");
+		}
+	}
+
+	// V23.14E intentionally has no target-loss RTL request path.
+	// Native AUTO_RTL is entered only by Commander (for example RC Channel-10).
 
 	bool release_altitude_reference_ready() const
 	{
@@ -7410,7 +7765,9 @@ private:
 		// V21.4最终防线：RC拥有姿态控制权或RC_OVERRIDE已锁存时，pn_guidance绝不再写vehicle_attitude_setpoint。
 		// RIG固定台架与DISARMED接口测试保留原行为。
 		if (!SIMULATION_MODE && armed() && _rig_stage.load() == 0u
-		    && (_rc_override_latched || rc_manual_attitude_owner_active(now))) {
+		    && (_rc_override_latched
+		        || rc_manual_attitude_owner_active(now)
+		        || pre_release_native_mc_pos_owner_active(now))) {
 			_diag_control_published = false;
 			_diag_thrust_out = 0.f;
 			_last_thrust_sp = 0.f;
@@ -8581,7 +8938,7 @@ private:
 		_launch_sequence_complete = true;
 
 		// V21.4: RELEASE瞬间锁存当前Commander模式，后续任何模式变化都触发RC/系统接管。
-		reset_rtl_handover();
+		reset_native_handover_state();
 		_rc_override_latched = false;
 		_guidance_release_nav_state = _vehicle_status.nav_state;
 		_guidance_release_nav_state_valid = true;
@@ -8634,7 +8991,7 @@ private:
 		_transition_phase = 0.f;
 
 		// V21.4: legacy RELEASE路径同样建立模式基线。
-		reset_rtl_handover();
+		reset_native_handover_state();
 		_rc_override_latched = false;
 		_guidance_release_nav_state = _vehicle_status.nav_state;
 		_guidance_release_nav_state_valid = true;
@@ -8902,24 +9259,56 @@ private:
 		return true;
 	}
 
-	// V23.06 short visual-loss coast. The first 250ms still use the exact cached command above.
-	// From 250~500ms, only BPN state is allowed to coast: keep speed/drag compensation along the
-	// current flight path, smoothly remove the stale lateral BPN vector, and retain the existing
-	// thrust/altitude/speed-brake protections. This gives the vision tracker time to reacquire
-	// without blindly steering on a half-second-old LOS.
-	bool coast_guidance_during_target_loss(const uint64_t now, const uint64_t loss_elapsed)
+	// Short visual-loss coast. The first 250ms still use the exact cached command above.
+	// After 250ms, BPN state may coast until the caller-selected bounded endpoint (500ms for
+	// observer/control-LOS degradation, 800ms for V23.14E real target loss): keep speed/drag
+	// compensation along the current flight path, smoothly remove stale lateral BPN, and retain
+	// the existing thrust/altitude/speed-brake protections without steering on stale LOS.
+	bool brake_during_target_reacquire_window(const uint64_t now)
+	{
+		// Used only when a real visual loss occurs during CLEARANCE/TRANSITION, where the BPN coast
+		// helper is intentionally unavailable. Keep pn_guidance as the sole attitude publisher, but
+		// replace a stale launch/transition command with bounded velocity damping while the 800ms
+		// visual reacquire timer is still open. This does NOT change GuidanceState, so a reacquired
+		// target can resume the paused launch/transition sequence.
+		if (!attitude_valid()) { return false; }
+
+		Vector3f accel_sp = calculate_safe_brake_accel();
+		apply_release_altitude_floor_guard(accel_sp);
+
+		float active_thrust_limit = GUIDANCE_THRUST_LIMIT;
+		if (_state == GuidanceState::LAUNCH_CLEARANCE
+		    || (_state == GuidanceState::TRANSITION && _alt_floor_active)) {
+			active_thrust_limit = CLEARANCE_THRUST_LIMIT;
+		} else if (_alt_floor_active) {
+			active_thrust_limit = ALT_FLOOR_THRUST_LIMIT;
+		}
+
+		constrain_net_accel_vertical_priority(accel_sp, active_thrust_limit);
+		_last_bpn_body.zero();
+		_last_axial_used = 0.f;
+		_last_bpn_norm_used = 0.f;
+		_last_predicted_thrust = predicted_thrust_norm_from_accel(accel_sp);
+		publish_accel_attitude_setpoint(accel_sp, now);
+		publish_guidance_acceleration(_last_bpn_body, false, now);
+		return true;
+	}
+
+	bool coast_guidance_during_target_loss(const uint64_t now, const uint64_t loss_elapsed,
+						    const uint64_t coast_end_us = TARGET_LOSS_COAST_MAX_US)
 	{
 		if (_state != GuidanceState::BPN
+		    || coast_end_us <= TARGET_LOSS_GRACE_US
 		    || loss_elapsed <= TARGET_LOSS_GRACE_US
-		    || loss_elapsed > TARGET_LOSS_COAST_MAX_US
+		    || loss_elapsed > coast_end_us
 		    || !_last_valid_guidance_cmd_valid) {
 			return false;
 		}
 
 		const float coast_u = math::constrain(
 			(float)(loss_elapsed - TARGET_LOSS_GRACE_US)
-			/ (float)(TARGET_LOSS_COAST_MAX_US - TARGET_LOSS_GRACE_US), 0.f, 1.f);
-		// Smooth 1->0 lateral authority across the coast window; zero end-slope avoids a step at 500ms.
+			/ (float)(coast_end_us - TARGET_LOSS_GRACE_US), 0.f, 1.f);
+		// Smooth 1->0 lateral authority across the selected coast window; zero end-slope avoids a step at handover.
 		const float bpn_keep = 1.f - smoothstep01(coast_u);
 
 		Vector3f velocity_ned;
@@ -8990,7 +9379,7 @@ private:
 
 		if (!_target_loss_coast_logged) {
 			PX4_WARN("TARGET LOSS coast: %.0f~%.0fms, hold speed/track and smoothly decay stale BPN",
-				(double)(TARGET_LOSS_GRACE_US * 1e-3f), (double)(TARGET_LOSS_COAST_MAX_US * 1e-3f));
+				(double)(TARGET_LOSS_GRACE_US * 1e-3f), (double)(coast_end_us * 1e-3f));
 			_target_loss_coast_logged = true;
 		}
 		return true;
@@ -10642,6 +11031,11 @@ private:
 			return;
 		}
 
+		// V23.14G: cache the live native Altitude/POSCTL attitude+thrust before AUX2 visual lock
+		// stops mc_pos_control. After STOP confirmation this snapshot bridges the short wait to AUX1.
+		update_pre_release_native_setpoint_cache(now);
+		process_pre_release_mc_pos_lifecycle(now);
+
 		// --------------------------------------------------------
 		// 第一次有效LOS
 		// WAIT_LOS -> LAUNCH
@@ -10688,6 +11082,23 @@ private:
 			_transition_phase = 1.f;
 			reset_rc_release_interlock();
 			reset_rc_override_latch();
+			_pre_release_mc_pos_stopped_for_visual_lock = false;
+			_pre_release_mc_pos_stop_pending = false;
+			_pre_release_mc_pos_running_confirmed = false;
+			_pre_release_mc_pos_last_attempt_time = 0;
+			_pre_release_visual_hold_valid = false;
+			_pre_release_visual_hold_q = Quatf{1.f, 0.f, 0.f, 0.f};
+			_pre_release_visual_hold_thrust = HOVER_THRUST;
+			_pre_release_visual_hold_sample_time = 0;
+			_pre_release_visual_hold_warn_time = 0;
+			_target_loss_hover_handover_active = false;
+			_target_loss_hover_last_start_attempt_time = 0;
+			_target_loss_hover_mode_pending = false;
+			_target_loss_hover_last_mode_request_time = 0;
+			_target_loss_hover_mode_request_count = 0;
+			_target_loss_hover_origin_nav_state_valid = false;
+			_target_loss_hover_origin_nav_state = 0;
+			_rc_mode_mc_pos_last_start_attempt_time = 0;
 			reset_target_loss_grace();
 
 			_had_positive_closing = false;
@@ -10723,17 +11134,12 @@ private:
 		// --------------------------------------------------------
 		update_rc_authority(now, is_armed);
 
-		if (_rc_override_latched) {
-			// 这里故意不发布vehicle_attitude_setpoint；mc_att_control/Commander拥有最终控制权。
-			_last_bpn_body.zero();
-			publish_guidance_acceleration(_last_bpn_body, false, now);
-			publish_pn_guidance_diag(now);
-			return;
-		}
+		// V23.14F: >800ms target loss uses native Hold; any RC/Commander mode switch outranks it; AUTO_RTL remains immediate.
+		process_auto_rtl_mc_pos_watchdog(now);
+		process_target_loss_hover_handover(now);
+		process_native_hover_mode_request(now);
+		process_latched_native_mode_mc_pos_watchdog(now);
 
-		// V23.10: while target-loss RTL handover is active, pn_guidance remains in SAFE_HOVER until
-		// Commander actually enters RTL. update_rc_authority() above already gives RC manual mode first priority.
-		process_rtl_handover(now);
 		if (_rc_override_latched) {
 			_last_bpn_body.zero();
 			publish_guidance_acceleration(_last_bpn_body, false, now);
@@ -10776,8 +11182,16 @@ private:
 				PX4_ERR("%s refused: attitude invalid", source);
 			} else if (!release_altitude_reference_ready()) {
 				PX4_ERR("%s refused: local Z/VZ invalid; altitude floor unavailable", source);
+			} else if (!SIMULATION_MODE && !pre_release_visual_takeover_mode_active(now)) {
+				PX4_ERR("%s refused: AUX1 requires the pre-release staging mode to remain ALTCTL or POSCTL", source);
+			} else if (!SIMULATION_MODE && (!_pre_release_mc_pos_stopped_for_visual_lock
+			                                   || _pre_release_mc_pos_stop_pending
+			                                   || !_pre_release_visual_hold_valid)) {
+				PX4_ERR("%s refused: AUX2 lock must first confirm mc_pos_control STOP and airborne hold takeover", source);
+			} else if (!SIMULATION_MODE && (!position_valid() || !velocity_valid())) {
+				PX4_ERR("%s refused: local XY/Z position+velocity must be valid for target-loss native hover fallback", source);
 			} else if (!SIMULATION_MODE && rc_manual_attitude_owner_active(now)) {
-				PX4_ERR("%s refused: RC Manual/Stabilized/Acro mode owns control; switch to guidance mode then AUX1 LOW->HIGH", source);
+				PX4_ERR("%s refused: RC Manual/Stabilized/Acro mode owns control; return to Altitude/Position staging mode then AUX1 LOW->HIGH", source);
 			} else if (DIRECT_BPN_AFTER_RELEASE && !control_los_rate_ready(now)) {
 				// 旧流程可借CLEARANCE/TRANSITION等待observer建立；直接BPN没有这个缓冲，因此RELEASE前必须确认BPN LOS-rate已经可用。
 				PX4_ERR("%s refused: direct BPN LOS-rate not ready", source);
@@ -10803,17 +11217,55 @@ private:
 		monitor_target_pass(now);
 
 		// --------------------------------------------------------
-		// V23.06 LOS/target失效保护：stale立即SAFE；target/control LOS先250ms全指令保持，
-		// BPN状态再允许至500ms的flight-path coast并平滑衰减旧BPN。
+		// V23.14E: real visual loss after AUX1 gets an 800ms continuous reacquire window before native Hold takeover.
+		// 0~250ms: exact last command; 250~800ms: flight-path coast with stale lateral BPN decaying to zero.
+		// If target_valid/fresh LOS returns inside the window, the timer is cancelled and visual guidance resumes.
+		// Observer/control-LOS degradation while target_valid remains true keeps the older 500ms bound.
 		// --------------------------------------------------------
 		if (formal_guidance_active()) {
 			const bool control_los_ready_now =
 				_los.target_valid
 				&& (_state == GuidanceState::LAUNCH_CLEARANCE || control_los_rate_ready(now));
 
-			if (!los_fresh(now)) {
-				reset_target_loss_grace();
-				enter_safe_hover(now, "LOS stale");
+			if (!los_fresh(now) || !_los.target_valid) {
+				if (_target_loss_start_time == 0) {
+					_target_loss_start_time = now;
+					_target_loss_hold_logged = false;
+					_target_loss_coast_logged = false;
+					PX4_WARN("TARGET LOSS: start 800ms visual reacquire window before native Hold handover");
+				}
+
+				const uint64_t loss_elapsed = now >= _target_loss_start_time
+					? now - _target_loss_start_time : TARGET_VALID_LOSS_HOVER_DELAY_US + 1ULL;
+
+				if (loss_elapsed <= TARGET_LOSS_GRACE_US) {
+					if (!hold_last_guidance_during_target_loss(now)) {
+						if (attitude_valid() && _last_setpoint_pub_time > 0) {
+							publish_direct_attitude(_last_q_sp, _last_thrust_sp, now);
+						}
+						_last_bpn_body.zero();
+						publish_guidance_acceleration(_last_bpn_body, false, now);
+					}
+					publish_pn_guidance_diag(now);
+					if (!_bench_realtime_enabled.load()) { print_debug(now); }
+					return;
+				}
+
+				if (loss_elapsed <= TARGET_VALID_LOSS_HOVER_DELAY_US) {
+					const bool fallback_published = (_state == GuidanceState::BPN)
+						? coast_guidance_during_target_loss(now, loss_elapsed, TARGET_VALID_LOSS_HOVER_DELAY_US)
+						: brake_during_target_reacquire_window(now);
+
+					if (fallback_published) {
+						publish_pn_guidance_diag(now);
+						if (!_bench_realtime_enabled.load()) { print_debug(now); }
+						return;
+					}
+				}
+
+				begin_target_loss_hover_handover(now, !los_fresh(now)
+					? "LOS stale continuously >800ms after AUX1"
+					: "target_valid false continuously >800ms after AUX1");
 
 			} else if (!control_los_ready_now) {
 				if (_target_loss_start_time == 0) {
@@ -10843,12 +11295,14 @@ private:
 					return;
 				}
 
-				begin_target_loss_rtl_handover(now, "target/control LOS invalid >500ms");
+				begin_target_loss_hover_handover(now, "control LOS invalid >500ms with target still valid");
 
 			} else if (_target_loss_start_time != 0) {
 				const uint64_t paused_us = now >= _target_loss_start_time ? now - _target_loss_start_time : 0;
 				if ((_state == GuidanceState::LAUNCH_CLEARANCE || _state == GuidanceState::TRANSITION)
-				    && paused_us > 0 && paused_us <= TARGET_LOSS_GRACE_US + LOOP_INTERVAL_US) {
+				    && paused_us > 0 && paused_us <= TARGET_VALID_LOSS_HOVER_DELAY_US + LOOP_INTERVAL_US) {
+					// V23.14E: visual-loss reacquire windows pause launch/transition progress for the full
+					// bounded 800ms window, so reacquisition resumes from the pre-loss transition phase.
 					_state_enter_time += paused_us;
 				}
 				PX4_INFO("TARGET REACQUIRED after %.1fms; resume guidance", (double)paused_us * 1e-3);
@@ -10917,12 +11371,9 @@ private:
 
 			} else {
 				if (attitude_valid()) {
-					// BPN_READY真正保持进入READY时锁定的_hold_q，禁止每周期用实际姿态覆盖。
-					publish_direct_attitude(
-						_hold_q,
-						WAIT_RELEASE_THRUST,
-						now
-					);
+					// V23.14G: after AUX2 lock has stopped mc_pos_control, bridge the airborne
+					// interval to AUX1 with the last fresh native attitude/thrust snapshot.
+					publish_pre_release_wait_setpoint(now);
 				}
 
 				_last_bpn_body.zero();
@@ -10939,11 +11390,7 @@ private:
 
 		case GuidanceState::WAIT_RELEASE:
 		{
-			publish_direct_attitude(
-				_hold_q,
-				WAIT_RELEASE_THRUST,
-				now
-			);
+			publish_pre_release_wait_setpoint(now);
 
 			_last_bpn_body.zero();
 
